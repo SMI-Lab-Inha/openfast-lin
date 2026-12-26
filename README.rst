@@ -21,6 +21,10 @@ and to the wave input of the HydroDyn excitation states, are described there as
 well. The code is compiled in the same way as OpenFAST. Questions about these additions can be raised as issues in
 this repository.
 
+The folder `examples/consistent_linearization <examples/consistent_linearization>`_
+contains the scripts that find the linear model for a sea state, with the IEA 15 MW
+turbine on the VolturnUS-S semisubmersible in a storm sea as an example.
+
 Contact: Jae Hoon Seo, SMI Lab, Department of Naval Architecture and Ocean
 Engineering, Inha University.
 

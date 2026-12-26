@@ -212,7 +212,8 @@ The covariance corresponds to a sea state and depends on the response of the
 linear model. It is found by iteration: linearize, compute the covariance that
 the linear model predicts in the sea state, and repeat with that covariance
 until it no longer changes. Under-relaxation with a factor of about 0.6 is
-recommended.
+recommended. The folder ``examples/consistent_linearization`` contains Python
+scripts for this iteration and an example for a semisubmersible in a storm sea.
 
 Module support for linearization
 ----------------------------------
