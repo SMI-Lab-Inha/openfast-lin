@@ -100,6 +100,24 @@ SUBROUTINE FAST_InitializeAll_T( t_initial, TurbID, Turbine, ErrStat, ErrMsg, In
    if (Turbine%p_FAST%Linearize) then
       call ModGlue_Init(Turbine%p_Glue, Turbine%m_Glue, Turbine%y_Glue, &
                         Turbine%p_FAST, Turbine%m_FAST, Turbine, ErrStat, ErrMsg)
+      if (ErrStat >= AbortErrLev) return
+
+      ! Finite-difference steps of the module continuous states (all copies of the variable lists)
+      if (Turbine%p_FAST%LinStepScale /= 1.0_ReKi) then
+         block
+            integer(IntKi) :: i
+            real(R8Ki)     :: s
+            s = real(Turbine%p_FAST%LinStepScale, R8Ki)
+            do i = 1, size(Turbine%m_Glue%ModData)
+               Turbine%m_Glue%ModData(i)%Vars%x(:)%Perturb = s*Turbine%m_Glue%ModData(i)%Vars%x(:)%Perturb
+            end do
+            do i = 1, size(Turbine%m_Glue%ModGlue%ModData)
+               Turbine%m_Glue%ModGlue%ModData(i)%Vars%x(:)%Perturb = s*Turbine%m_Glue%ModGlue%ModData(i)%Vars%x(:)%Perturb
+            end do
+            Turbine%m_Glue%ModGlue%Vars%x(:)%Perturb = s*Turbine%m_Glue%ModGlue%Vars%x(:)%Perturb
+            call WrScr(' Linearization: continuous-state finite-difference steps scaled by '//trim(Num2LStr(s)))
+         end block
+      end if
    end if
 
 END SUBROUTINE FAST_InitializeAll_T
@@ -3439,6 +3457,24 @@ SUBROUTINE FAST_ReadPrimaryFile( InputFile, p, m_FAST, OverrideAbortErrLev, ErrS
    CALL ReadVar( UnIn, InputFile, p%LinOutMod, "LinOutMod", "Write module-level linearization output files in addition to output for full system? (flag)", ErrStat2, ErrMsg2, UnEc)
    if (Failed()) return
 
+      ! Optional lines, in any order: LinEquil - static equilibrium before the first linearization (flag);
+      ! OrbitAccel - periodic steady-state acceleration with CalcSteady {0: off, 1: Newton shooting, N>1: Anderson};
+      ! LinStepScale - scale factor on the finite-difference steps of the module continuous states (-) [default 1];
+      ! LinStepCheck - check the finite-difference Jacobians at the steps h, h/2 and h/4 (flag) [default False]
+      ! OrbitMBC - Newton shooting with the one-revolution sensitivity in multi-blade coordinates (flag) [default False]
+   p%LinEquil = .false.
+   p%OrbitAccel = 0
+   p%OrbitMBC = .false.
+   p%LinStepScale = 1.0_ReKi
+   p%LinStepCheck = .false.
+   call ReadOptionalLinLines()
+   if (Failed()) return
+   if (p%LinStepScale <= 0.0_ReKi) then
+      ErrStat2 = ErrID_Fatal
+      ErrMsg2 = 'LinStepScale must be positive.'
+      if (Failed()) return
+   end if
+
    !---------------------- VISUALIZATION -----------------------------------------------
    CALL ReadCom( UnIn, InputFile, 'Section Header: Visualization', ErrStat2, ErrMsg2, UnEc )
    if (Failed()) return
@@ -3523,6 +3559,34 @@ CONTAINS
       Failed = ErrStat >= AbortErrLev
       if (Failed) call cleanup()
    end function
+
+   !> Read the optional LinEquil, OrbitAccel, OrbitMBC, LinStepScale and LinStepCheck lines that may follow LinOutMod; the file
+   !! position is left at the first line that holds none of them
+   subroutine ReadOptionalLinLines()
+      character(1024) :: Line
+      integer(IntKi)  :: ios, k
+      ErrStat2 = ErrID_None
+      ErrMsg2  = ''
+      do k = 1, 5
+         read(UnIn, '(A)', iostat=ios) Line
+         if (ios /= 0) return
+         backspace(UnIn)
+         if (index(Line, 'OrbitMBC') > 0) then
+            CALL ReadVar( UnIn, InputFile, p%OrbitMBC, "OrbitMBC", "Newton shooting: sensitivity in multi-blade coordinates (flag)", ErrStat2, ErrMsg2, UnEc)
+         else if (index(Line, 'LinEquil') > 0) then
+            CALL ReadVar( UnIn, InputFile, p%LinEquil, "LinEquil", "Solve for the static equilibrium before the first linearization? (flag)", ErrStat2, ErrMsg2, UnEc)
+         else if (index(Line, 'OrbitAccel') > 0) then
+            CALL ReadVar( UnIn, InputFile, p%OrbitAccel, "OrbitAccel", "Periodic steady-state acceleration (switch)", ErrStat2, ErrMsg2, UnEc)
+         else if (index(Line, 'LinStepCheck') > 0) then
+            CALL ReadVar( UnIn, InputFile, p%LinStepCheck, "LinStepCheck", "Check the finite-difference Jacobians at the steps h, h/2 and h/4 (flag)", ErrStat2, ErrMsg2, UnEc)
+         else if (index(Line, 'LinStepScale') > 0) then
+            CALL ReadVar( UnIn, InputFile, p%LinStepScale, "LinStepScale", "Scale factor on the finite-difference steps of the module continuous states (-)", ErrStat2, ErrMsg2, UnEc)
+         else
+            return
+         end if
+         if (ErrStat2 >= AbortErrLev) return
+      end do
+   end subroutine ReadOptionalLinLines
 END SUBROUTINE FAST_ReadPrimaryFile
 !----------------------------------------------------------------------------------------------------------------------------------
 !> This routine reads in the primary FAST input file for steady-state calculations, does some validation, and places the values it reads in the
@@ -6835,6 +6899,698 @@ END SUBROUTINE FAST_Linearize_Tary
 !----------------------------------------------------------------------------------------------------------------------------------
 !> Routine that performs lineaization at an operating point for a turbine. This is a separate subroutine so that the FAST
 !! driver programs do not need to change or operate on the individual module level.
+!> Static equilibrium of the coupled system before linearization (parked or idling rotor, steady inflow and still water).
+!! Newton iteration x <- x + lambda dx with A dx = -xdot(x), A the full-system state matrix built from the module
+!! Jacobians; dx is the minimum-norm least-squares solution, so states with no restoring (a free rotor or yaw) are left
+!! unchanged.
+!! - Inputs: xdot(x) must be evaluated with the inputs that belong to x. The time-step input-output solve accepts its
+!!   inputs when the mean correction is below ConvTol without applying that correction, so after a small state update
+!!   the structural loads can remain those of the previous state and the iteration stalls. After every update the inputs
+!!   are therefore re-solved to EquilConvTol.
+!! - Jacobian steps: A is built with the continuous-state finite-difference steps of the linearization scaled by
+!!   EquilStepScale. With the default steps, a central difference across a non-smooth state function (seabed contact of
+!!   a resting mooring-line node, whose penetration is smaller than the MoorDyn step) gives a wrong slope and an
+!!   oscillating iteration. The linearization itself keeps its own steps.
+!! - Damping: a step is accepted by the natural monotonicity test (the simplified Newton correction at the trial state,
+!!   with the same A, is smaller than (1 - lambda/4) times the step), otherwise lambda is halved.
+!! Convergence: largest state update below StepTol. The time integrator is restarted at the equilibrium.
+SUBROUTINE FAST_SolveEquilibrium_T(t_global, Turbine, ErrStat, ErrMsg)
+   REAL(DbKi),               INTENT(IN   ) :: t_global            !< current simulation time
+   TYPE(FAST_TurbineType),   INTENT(INOUT) :: Turbine             !< all data for one instance of a turbine
+   INTEGER(IntKi),           INTENT(  OUT) :: ErrStat             !< Error status of the operation
+   CHARACTER(*),             INTENT(  OUT) :: ErrMsg              !< Error message if ErrStat /= ErrID_None
+
+   CHARACTER(*),             PARAMETER     :: RoutineName = 'FAST_SolveEquilibrium_T'
+   INTEGER(IntKi),           PARAMETER     :: MaxIter = 20
+   INTEGER(IntKi),           PARAMETER     :: MaxHalve = 6               ! smallest damping factor 1/64
+   REAL(R8Ki),               PARAMETER     :: StepTol = 1.0e-7_R8Ki      ! largest state update at convergence
+   REAL(R8Ki),               PARAMETER     :: EquilConvTol = 1.0e-12_R8Ki ! input-output solve tolerance (measure of ConvTol)
+   INTEGER(IntKi),           PARAMETER     :: EquilMaxConvIter = 50
+   REAL(R8Ki),               PARAMETER     :: EquilStepScale = 0.01_R8Ki  ! state steps of A relative to the linearization
+   INTEGER(IntKi)                          :: ErrStat2
+   CHARACTER(ErrMsgLen)                    :: ErrMsg2
+   INTEGER(IntKi)                          :: it, n, rank, info, lwork, liwork(1), jx, jd, ih, i, nv
+   REAL(R8Ki)                              :: rcond, wq(1), dxmax, xdmax, lambda, dbmax
+   REAL(R8Ki), ALLOCATABLE                 :: A0(:,:), A(:,:), b(:,:), sv(:), work(:), x0(:), x(:), f(:), dx(:), dbar(:)
+   REAL(R8Ki), ALLOCATABLE                 :: PertSave(:)
+   INTEGER(IntKi), ALLOCATABLE             :: iwork(:)
+   CHARACTER(200)                          :: InpMsg
+
+   ErrStat = ErrID_None
+   ErrMsg  = ""
+
+   associate (m => Turbine%m_Glue, Lin => Turbine%m_Glue%ModGlue%Lin)
+      n = size(Lin%dx)
+      if (n == 0) return
+      allocate(A0(n, n), A(n, n), b(n, 1), sv(n), x0(n), x(n), f(n), dx(n), dbar(n))
+      rcond = 1.0e-12_R8Ki
+
+      ! Linearization steps of the module continuous states (restored after every Jacobian)
+      nv = 0
+      do i = 1, size(m%ModGlue%ModData)
+         nv = nv + size(m%ModGlue%ModData(i)%Vars%x)
+      end do
+      allocate(PertSave(max(1, nv)))
+
+      ! Inputs consistent with the initial states
+      call SolveInputs(); if (ErrStat >= AbortErrLev) return
+      call WrScr(' Equilibrium start: '//trim(InpMsg))
+
+      do it = 1, MaxIter
+
+         call ScaleSteps(.true.)
+         call ModGlue_StateJacobian(Turbine%p_FAST, m, t_global, Turbine, ErrStat2, ErrMsg2)
+         call ScaleSteps(.false.)
+         if (Failed()) return
+
+         ! Minimum-norm least-squares Newton step
+         A0 = Lin%dXdx
+         x0 = Lin%x
+         f = Lin%dx
+         xdmax = maxval(abs(f))
+         jx = maxloc(abs(f), 1)
+         call LstSq(f, dx); if (ErrStat >= AbortErrLev) return
+         dxmax = maxval(abs(dx))
+         jd = maxloc(abs(dx), 1)
+         call WrScr(' Equilibrium iteration '//trim(Num2LStr(it))//': max |xdot| = '//trim(Num2LStr(xdmax))// &
+                    ', max |dx| = '//trim(Num2LStr(dxmax))//', rank '//trim(Num2LStr(rank))//' of '//trim(Num2LStr(n)))
+         call WrScr('   max |xdot| at '//trim(StateName(jx))//'; max |dx| at '//trim(StateName(jd)))
+
+         ! Damped update: halve lambda until the natural monotonicity test holds
+         lambda = 1.0_R8Ki
+         do ih = 0, MaxHalve
+            call SetTrial(lambda); if (ErrStat >= AbortErrLev) return
+            if (dxmax < StepTol) exit
+            call Residual(); if (ErrStat >= AbortErrLev) return
+            call LstSq(f, dbar); if (ErrStat >= AbortErrLev) return
+            dbmax = maxval(abs(dbar))
+            if (dbmax <= (1.0_R8Ki - 0.25_R8Ki*lambda)*dxmax) exit
+            if (ih == MaxHalve) then
+               call WrScr('   monotonicity test not met at lambda = '//trim(Num2LStr(lambda))//'; step kept')
+               exit
+            end if
+            call WrScr('   lambda = '//trim(Num2LStr(lambda))//': next correction '//trim(Num2LStr(dbmax))// &
+                       ' > (1 - lambda/4) max |dx|; halving')
+            lambda = 0.5_R8Ki*lambda
+         end do
+         if (lambda < 1.0_R8Ki) call WrScr('   step accepted with lambda = '//trim(Num2LStr(lambda)))
+         call WrScr('   '//trim(InpMsg))
+
+         if (dxmax < StepTol) return
+      end do
+      call SetErrStat(ErrID_Warn, 'Static equilibrium not converged in '//trim(Num2LStr(MaxIter))//' iterations.', &
+                      ErrStat, ErrMsg, RoutineName)
+   end associate
+
+contains
+   logical function Failed()
+      call SetErrStat(ErrStat2, ErrMsg2, ErrStat, ErrMsg, RoutineName)
+      Failed = ErrStat >= AbortErrLev
+   end function Failed
+
+   !> Scale (Scale = .true.) or restore the finite-difference steps of the module continuous states.
+   subroutine ScaleSteps(Scale)
+      logical, intent(in) :: Scale
+      integer(IntKi)      :: i, j, k
+      k = 0
+      do i = 1, size(Turbine%m_Glue%ModGlue%ModData)
+         associate (Vx => Turbine%m_Glue%ModGlue%ModData(i)%Vars%x)
+            do j = 1, size(Vx)
+               k = k + 1
+               if (Scale) then
+                  PertSave(k) = Vx(j)%Perturb
+                  Vx(j)%Perturb = EquilStepScale*Vx(j)%Perturb
+               else
+                  Vx(j)%Perturb = PertSave(k)
+               end if
+            end do
+         end associate
+      end do
+   end subroutine ScaleSteps
+
+   !> Minimum-norm least-squares solution s of A0 s = -rhs (A0 is kept).
+   subroutine LstSq(rhs, s)
+      real(R8Ki), intent(in)    :: rhs(:)
+      real(R8Ki), intent(out)   :: s(:)
+      A = A0
+      b(:, 1) = -rhs
+      if (.not. allocated(work)) then
+         call dgelsd(n, n, 1, A, n, b, n, sv, rcond, rank, wq, -1, liwork, info)
+         lwork = int(wq(1)); allocate(work(lwork), iwork(max(1, liwork(1))))
+         A = A0; b(:, 1) = -rhs
+      end if
+      call dgelsd(n, n, 1, A, n, b, n, sv, rcond, rank, work, lwork, iwork, info)
+      if (info /= 0) then
+         ErrStat2 = ErrID_Fatal; ErrMsg2 = 'Least-squares solve for the equilibrium step failed.'
+         if (Failed()) return
+      end if
+      s = b(:, 1)
+   end subroutine LstSq
+
+   !> States x0 + lambda dx, inputs re-solved, integrator restarted.
+   subroutine SetTrial(lam)
+      real(R8Ki), intent(in) :: lam
+      associate (m => Turbine%m_Glue, Lin => Turbine%m_Glue%ModGlue%Lin)
+         x = x0
+         call MV_AddDelta(m%ModGlue%Vars%x, lam*dx, x)
+         Lin%x = x
+         call ModGlue_SetStates(m, Lin%x, Turbine, ErrStat2, ErrMsg2)
+         if (Failed()) return
+         call SolveInputs()
+      end associate
+   end subroutine SetTrial
+
+   !> State derivative f = xdot at the current states and inputs.
+   subroutine Residual()
+      integer(IntKi) :: i
+      do i = 1, size(Turbine%m_Glue%ModGlue%ModData)
+         associate (ModData => Turbine%m_Glue%ModGlue%ModData(i))
+            call FAST_GetOP(ModData, t_global, INPUT_CURR, STATE_CURR, Turbine, ErrStat2, ErrMsg2, &
+                            dx_op=ModData%Lin%dx, dx_glue=f)
+            if (Failed()) return
+         end associate
+      end do
+   end subroutine Residual
+
+   !> Inputs consistent with the current states: the time-step restart (input-output solve at ConvTol), then the same
+   !! input-output equations re-solved to EquilConvTol with full steps and the Jacobian of the restart.
+   subroutine SolveInputs()
+      type(Glue_TCParam)   :: pTC
+      integer(IntKi)       :: ConvIter, ConvIter0
+      real(R8Ki)           :: ConvError, ConvError0
+      logical              :: IsConverged
+      call FAST_SolverStep0(Turbine%p_Glue%TC, Turbine%m_Glue%TC, Turbine%m_Glue%ModData, &
+                            Turbine%m_Glue%Mappings, Turbine, ErrStat2, ErrMsg2)
+      if (Failed()) return
+      ConvIter0 = nint(Turbine%y_FAST%DriverWriteOutput(1))
+      ConvError0 = real(Turbine%y_FAST%DriverWriteOutput(2), R8Ki)
+      pTC = Turbine%p_Glue%TC
+      pTC%ConvTol = EquilConvTol
+      pTC%MaxConvIter = EquilMaxConvIter
+      pTC%RelaxFactor = 1.0_R8Ki
+      pTC%AutoRelax = .false.
+      call FAST_CalcOutputsAndSolveForInputs(pTC, Turbine%m_Glue%TC, Turbine%m_Glue%ModData, Turbine%m_Glue%Mappings, &
+                                             t_global, INPUT_CURR, STATE_CURR, Turbine, ConvIter, ConvError, IsConverged, &
+                                             ErrStat2, ErrMsg2, UpdateJacobian=.false.)
+      if (ErrStat2 == ErrID_Warn) then   ! not converged to EquilConvTol: reported below, not an error
+         ErrStat2 = ErrID_None; ErrMsg2 = ''
+      end if
+      if (Failed()) return
+      InpMsg = 'time-step input solve: '//trim(Num2LStr(ConvIter0))//' corrections applied, error '// &
+               trim(Num2LStr(ConvError0))//'; equilibrium input solve: '//trim(Num2LStr(ConvIter))// &
+               ' corrections, error '//trim(Num2LStr(ConvError))
+      if (.not. IsConverged) InpMsg = trim(InpMsg)//' (above '//trim(Num2LStr(EquilConvTol))//')'
+      call FAST_InitInputStateArrays(Turbine%m_Glue%ModData, t_global, Turbine%p_FAST%DT, Turbine, ErrStat2, ErrMsg2)
+      if (Failed()) return
+      call Glue_CopyTC_State(Turbine%m_Glue%TC%StatePred, Turbine%m_Glue%TC%StateCurr, MESH_NEWCOPY, ErrStat2, ErrMsg2)
+      if (Failed()) return
+   end subroutine SolveInputs
+
+   !> Name of glue state j.
+   function StateName(j) result(Name)
+      integer(IntKi), intent(in) :: j
+      character(LinChanLen)      :: Name
+      integer(IntKi)             :: iv
+      Name = 'state '//trim(Num2LStr(j))
+      do iv = 1, size(Turbine%m_Glue%ModGlue%Vars%x)
+         associate (Var => Turbine%m_Glue%ModGlue%Vars%x(iv))
+            if (j >= Var%iLoc(1) .and. j <= Var%iLoc(2)) then
+               if (allocated(Var%LinNames)) then
+                  if (size(Var%LinNames) >= j - Var%iLoc(1) + 1) Name = Var%LinNames(j - Var%iLoc(1) + 1)
+               end if
+               return
+            end if
+         end associate
+      end do
+   end function StateName
+END SUBROUTINE FAST_SolveEquilibrium_T
+!----------------------------------------------------------------------------------------------------------------------------------
+!> Acceleration of the steady-state search towards the periodic orbit (CalcSteady with OrbitAccel > 0).
+!! The state at the first target azimuth is sampled every revolution; the change over one revolution is the residual of
+!! the periodic orbit. OrbitAccel = 1 corrects it by Newton shooting with the one-revolution sensitivity from the
+!! linearized state matrix; OrbitAccel > 1 extrapolates from the last OrbitAccel revolutions (Anderson). The slowly
+!! converging modes (platform, rotor speed with the trim controller) are removed by the correction instead of being
+!! integrated out.
+SUBROUTINE FAST_OrbitAccel_T(t_global, Turbine, ErrStat, ErrMsg)
+   REAL(DbKi),               INTENT(IN   ) :: t_global            !< current simulation time
+   TYPE(FAST_TurbineType),   INTENT(INOUT) :: Turbine             !< all data for one instance of a turbine
+   INTEGER(IntKi),           INTENT(  OUT) :: ErrStat             !< Error status of the operation
+   CHARACTER(*),             INTENT(  OUT) :: ErrMsg              !< Error message if ErrStat /= ErrID_None
+
+   ! Acceleration of the steady-state search towards the periodic orbit. At the start of each revolution (first
+   ! target azimuth) the state s_k that began the previous revolution and the state e_k = G(s_k) that ends it give
+   ! the residual f_k = e_k - s_k. The state is then shifted at the current time:
+   !   OrbitAccel = 1: Newton shooting, c = (I - M)^-1 M f_k, with the one-revolution sensitivity M = exp(A T)
+   !                   from the linearized state matrix A at the current state, augmented with the trim integral;
+   !                   A is reused while the residual contracts quickly (chord Newton) and recomputed otherwise.
+   !                   With OrbitMBC (three blades), the rotating-frame blade states are expressed in multi-blade
+   !                   coordinates, x = Tb(psi) z, in which the state matrix of an isotropic rotor is nearly constant:
+   !                   M = Tb(psi0) exp(Az T) Tb(psi0)^-1 with Az = Tb^-1 (A Tb - Omega dTb/dpsi) at the Jacobian
+   !                   azimuth. Freezing A in the rotating frame instead mispredicts the fast, lightly damped blade
+   !                   modes (tens of radians of phase per revolution). The step, computed for the state at the
+   !                   azimuth crossing, is propagated with exp(A dt) to the time step at which it is applied.
+   !   OrbitAccel > 1: Anderson extrapolation from the stored differences of the last OrbitAccel revolutions,
+   !                   started once the residual contracts.
+   ! Quantities are scaled by the linearization perturbation sizes. A step is limited to a multiple of the
+   ! residual; a step after which the residual grows is undone and the limit halved. The rotor azimuth is excluded.
+
+   CHARACTER(*),             PARAMETER     :: RoutineName = 'FAST_OrbitAccel_T'
+   INTEGER(IntKi),           PARAMETER     :: StartRev = 3            ! first revolution at which Anderson may start
+   REAL(R8Ki),               PARAMETER     :: Contract = 0.25_R8Ki    ! residual ratio below which A is reused
+   REAL(R8Ki),               PARAMETER     :: ResTol = 1.0e-3_R8Ki    ! scaled residual below which no step is taken
+   REAL(R8Ki),               PARAMETER     :: ResJac = 1.0e-1_R8Ki    ! scaled residual below which A is not recomputed
+   INTEGER(IntKi)                          :: ErrStat2
+   CHARACTER(ErrMsgLen)                    :: ErrMsg2
+   INTEGER(IntKi)                          :: i, k, n, nx, mem, rank, info, lwork, liwork(1)
+   REAL(R8Ki)                              :: res, step, wq(1), Tper, grow
+   REAL(DbKi)                              :: ts
+   REAL(R8Ki), ALLOCATABLE                 :: xc(:), xs(:), f(:), g(:), c(:), cl(:), Ak(:,:), bk(:,:), sv(:), work(:)
+   INTEGER(IntKi), ALLOCATABLE             :: iwork(:)
+   LOGICAL                                 :: HasTrim, Newton
+   CHARACTER(20)                           :: Kind
+
+   ErrStat = ErrID_None
+   ErrMsg  = ""
+
+   associate (CS => Turbine%m_Glue%CS, Lin => Turbine%m_Glue%ModGlue%Lin, Vars => Turbine%m_Glue%ModGlue%Vars)
+
+   nx  = Vars%Nx
+   n   = nx + 1
+   Newton = Turbine%p_FAST%OrbitAccel == 1
+   mem = max(1, Turbine%p_FAST%OrbitAccel)
+   HasTrim = Turbine%p_FAST%CompServo == Module_SrvD .and. Turbine%p_FAST%TrimCase /= TrimCase_none
+   grow = 1.0_R8Ki
+   if (Newton) grow = 2.0_R8Ki
+
+   ! First call: storage, scale factors (the linearization perturbation of each state), rotor azimuth and speed
+   if (.not. allocated(CS%Acc_xPrev)) then
+      allocate(CS%Acc_xPrev(n), CS%Acc_xStart(n), CS%Acc_fPrev(n), CS%Acc_gPrev(n), CS%Acc_dF(n, mem), CS%Acc_dG(n, mem), &
+               CS%Acc_scale(n), CS%Acc_xRestore(n), CS%Acc_M(n, n))
+      CS%Acc_scale = 1.0_R8Ki
+      CS%Acc_iAz = 0
+      CS%Acc_iSpd = 0
+      do i = 1, size(Vars%x)
+         associate (Var => Vars%x(i))
+            CS%Acc_scale(Var%iLoc(1):Var%iLoc(2)) = max(Var%Perturb, 1.0e-6_R8Ki)
+            if (Var%Name == 'GeneratorAzimuth') then
+               if (Var%Field == FieldAngularDisp) CS%Acc_iAz = Var%iLoc(1)
+               if (Var%Field == FieldAngularVel)  CS%Acc_iSpd = Var%iLoc(1)
+            end if
+         end associate
+      end do
+      CS%Acc_scale(n) = 1.0e-2_R8Ki
+      do i = 1, size(Vars%u)
+         if (Turbine%p_FAST%TrimCase == TrimCase_torque .and. Vars%u(i)%Name == 'GenTrq') &
+            CS%Acc_scale(n) = max(Vars%u(i)%Perturb, 1.0e-6_R8Ki)
+         if (Turbine%p_FAST%TrimCase == TrimCase_pitch .and. Vars%u(i)%Name == 'BlPitchCom') &
+            CS%Acc_scale(n) = max(Vars%u(i)%Perturb, 1.0e-6_R8Ki)
+      end do
+      CS%Acc_fPrev = 0.0_R8Ki
+      CS%Acc_gPrev = 0.0_R8Ki
+      CS%Acc_nHist = 0
+      CS%Acc_HavePrev = .false.
+      CS%Acc_HaveStart = .false.
+      CS%Acc_HaveM = .false.
+      CS%Acc_Active = .false.
+      CS%Acc_Stepped = .false.
+      CS%Acc_resPrev = huge(1.0_R8Ki)
+      CS%Acc_resStep = 0.0_R8Ki
+      CS%Acc_cap = 10.0_R8Ki
+      if (Newton) CS%Acc_cap = 100.0_R8Ki
+      if (Newton .and. Turbine%p_FAST%OrbitMBC) call BuildTriplets()
+   end if
+
+   ! Current state: glue continuous states and the trim integral
+   allocate(xc(n))
+   do i = 1, size(Turbine%m_Glue%ModGlue%ModData)
+      associate (ModData => Turbine%m_Glue%ModGlue%ModData(i))
+         call FAST_GetOP(ModData, t_global, INPUT_CURR, STATE_CURR, Turbine, ErrStat2, ErrMsg2, &
+                         x_op=ModData%Lin%x, x_glue=Lin%x)
+         if (Failed()) return
+      end associate
+   end do
+   xc(1:nx) = Lin%x
+   xc(n) = 0.0_R8Ki
+   if (HasTrim) xc(n) = real(Turbine%SrvD%xd(1, STATE_CURR)%CtrlIntegral, R8Ki)
+
+   if (CS%RevStart .and. CS%Acc_HavePrev) then
+
+      ! State and time at the first target azimuth
+      xs = CS%Acc_xPrev + CS%RevFrac*(xc - CS%Acc_xPrev)
+      ts = t_global - (1.0_R8Ki - CS%RevFrac)*Turbine%p_FAST%DT
+
+      if (.not. CS%Acc_HaveStart) then
+         CS%Acc_xStart = xs
+         CS%Acc_tStart = ts
+         CS%Acc_HaveStart = .true.
+      else
+         Tper = real(ts - CS%Acc_tStart, R8Ki)
+         CS%Acc_tStart = ts
+         f = (xs - CS%Acc_xStart)/CS%Acc_scale
+         g = xs/CS%Acc_scale
+         if (CS%Acc_iAz > 0) then
+            f(CS%Acc_iAz) = 0.0_R8Ki
+            g(CS%Acc_iAz) = 0.0_R8Ki
+         end if
+         if (.not. HasTrim) then
+            f(n) = 0.0_R8Ki
+            g(n) = 0.0_R8Ki
+         end if
+         res = maxval(abs(f))
+         allocate(c(n))
+         c = 0.0_R8Ki
+
+         if (CS%Acc_Stepped .and. res > grow*CS%Acc_resStep) then
+
+            ! The last step did not reduce the residual: undo it and start again
+            CS%Acc_cap = max(1.0_R8Ki, 0.5_R8Ki*CS%Acc_cap)
+            call WrScr(' Orbit acceleration: revolution '//trim(Num2LStr(CS%NumRotations))//', residual '// &
+                       trim(Num2LStr(res))//' above '//trim(Num2LStr(CS%Acc_resStep))//'; step undone, limit '// &
+                       trim(Num2LStr(CS%Acc_cap)))
+            c = CS%Acc_xRestore - xs
+            if (CS%Acc_iAz > 0) c(CS%Acc_iAz) = 0.0_R8Ki
+            call ApplyShift(c)
+            if (ErrStat >= AbortErrLev) return
+            CS%Acc_xStart = CS%Acc_xRestore
+            CS%Acc_nHist = 0
+            CS%Acc_fPrev = 0.0_R8Ki
+            CS%Acc_Active = .false.
+            CS%Acc_HaveM = .false.
+            CS%Acc_Stepped = .false.
+            CS%Acc_resPrev = CS%Acc_resStep
+
+         else
+
+            Kind = ''
+            if (res < ResTol) then
+               Kind = ' (converged)'
+            else if (Newton) then
+               ! Chord Newton: recompute the sensitivity when the last step contracted the residual too little
+               if (.not. CS%Acc_HaveM .or. (CS%Acc_Stepped .and. res > Contract*CS%Acc_resStep .and. res > ResJac)) then
+                  call RevolutionSensitivity(Tper)
+                  if (ErrStat >= AbortErrLev) return
+                  Kind = ' (new Jacobian)'
+               end if
+               ! c = (I - M)^-1 M f (minimum-norm least squares)
+               allocate(Ak(n, n), bk(n, 1), sv(n))
+               Ak = -CS%Acc_M
+               do i = 1, n
+                  Ak(i, i) = Ak(i, i) + 1.0_R8Ki
+               end do
+               bk(:, 1) = matmul(CS%Acc_M, f)
+               call dgelsd(n, n, 1, Ak, n, bk, n, sv, 1.0e-8_R8Ki, rank, wq, -1, liwork, info)
+               lwork = int(wq(1)); allocate(work(lwork), iwork(max(1, liwork(1))))
+               Ak = -CS%Acc_M
+               do i = 1, n
+                  Ak(i, i) = Ak(i, i) + 1.0_R8Ki
+               end do
+               bk(:, 1) = matmul(CS%Acc_M, f)
+               call dgelsd(n, n, 1, Ak, n, bk, n, sv, 1.0e-8_R8Ki, rank, work, lwork, iwork, info)
+               if (info == 0) c = bk(:, 1)
+            else
+               ! Anderson: extrapolate only once the residual contracts
+               if (.not. CS%Acc_Active .and. CS%NumRotations >= StartRev .and. res <= CS%Acc_resPrev) CS%Acc_Active = .true.
+               if (CS%Acc_Active) then
+                  if (any(CS%Acc_fPrev /= 0.0_R8Ki)) then
+                     do k = min(CS%Acc_nHist, mem - 1), 1, -1
+                        CS%Acc_dF(:, k + 1) = CS%Acc_dF(:, k)
+                        CS%Acc_dG(:, k + 1) = CS%Acc_dG(:, k)
+                     end do
+                     CS%Acc_dF(:, 1) = f - CS%Acc_fPrev
+                     CS%Acc_dG(:, 1) = g - CS%Acc_gPrev
+                     CS%Acc_nHist = min(CS%Acc_nHist + 1, mem)
+                  end if
+                  if (CS%Acc_nHist >= 1) then
+                     ! gamma = argmin |f - dF gamma|; next start = e - dG gamma
+                     k = CS%Acc_nHist
+                     allocate(Ak(n, k), bk(max(n, k), 1), sv(k))
+                     Ak = CS%Acc_dF(:, 1:k)
+                     bk = 0.0_R8Ki
+                     bk(1:n, 1) = f
+                     call dgelsd(n, k, 1, Ak, n, bk, max(n, k), sv, 1.0e-10_R8Ki, rank, wq, -1, liwork, info)
+                     lwork = int(wq(1)); allocate(work(lwork), iwork(max(1, liwork(1))))
+                     call dgelsd(n, k, 1, Ak, n, bk, max(n, k), sv, 1.0e-10_R8Ki, rank, work, lwork, iwork, info)
+                     if (info == 0) c = -matmul(CS%Acc_dG(:, 1:k), bk(1:k, 1))
+                  end if
+               end if
+               CS%Acc_fPrev = f
+               CS%Acc_gPrev = g
+            end if
+
+            if (CS%Acc_iAz > 0) c(CS%Acc_iAz) = 0.0_R8Ki
+            if (.not. HasTrim) c(n) = 0.0_R8Ki
+            step = maxval(abs(c))
+            if (step > CS%Acc_cap*res .and. step > 0.0_R8Ki) c = c*(CS%Acc_cap*res/step)
+
+            call WrScr(' Orbit acceleration: revolution '//trim(Num2LStr(CS%NumRotations))//', residual '// &
+                       trim(Num2LStr(res))//', step '//trim(Num2LStr(maxval(abs(c))))//trim(Kind))
+
+            CS%Acc_Stepped = any(c /= 0.0_R8Ki)
+            if (CS%Acc_Stepped) then
+               CS%Acc_xRestore = xs
+               CS%Acc_resStep = res
+               if (Newton .and. Turbine%p_FAST%OrbitMBC .and. allocated(CS%Acc_A)) then
+                  ! the step is for the state at the crossing (time ts); propagate it to the current time
+                  cl = PropagateStep(c, real(t_global - ts, R8Ki))
+                  if (CS%Acc_iAz > 0) cl(CS%Acc_iAz) = 0.0_R8Ki
+                  if (.not. HasTrim) cl(n) = 0.0_R8Ki
+                  c = c*CS%Acc_scale
+                  call ApplyShift(cl*CS%Acc_scale)
+               else
+                  c = c*CS%Acc_scale
+                  call ApplyShift(c)
+               end if
+               if (ErrStat >= AbortErrLev) return
+            end if
+            CS%Acc_xStart = xs + c
+            CS%Acc_resPrev = res
+         end if
+      end if
+   end if
+
+   CS%Acc_xPrev = xc
+   CS%Acc_HavePrev = .true.
+   end associate
+
+contains
+   logical function Failed()
+      call SetErrStat(ErrStat2, ErrMsg2, ErrStat, ErrMsg, RoutineName)
+      Failed = ErrStat >= AbortErrLev
+   end function Failed
+
+   !> Shift the current glue states and trim integral by dx (unscaled) and restart the solver from them
+   subroutine ApplyShift(dx)
+      REAL(R8Ki), INTENT(IN) :: dx(:)
+      associate (Lin => Turbine%m_Glue%ModGlue%Lin)
+      xc = xc + dx
+      Lin%x = xc(1:nx)
+      call ModGlue_SetStates(Turbine%m_Glue, Lin%x, Turbine, ErrStat2, ErrMsg2)
+      if (Failed()) return
+      if (HasTrim) then
+         Turbine%SrvD%xd(1, STATE_CURR)%CtrlIntegral = Turbine%SrvD%xd(1, STATE_CURR)%CtrlIntegral + real(dx(n), ReKi)
+         Turbine%SrvD%xd(1, STATE_CURR)%CtrlOffset   = Turbine%SrvD%xd(1, STATE_CURR)%CtrlOffset   + real(dx(n), ReKi)
+      end if
+      call FAST_SolverStep0(Turbine%p_Glue%TC, Turbine%m_Glue%TC, Turbine%m_Glue%ModData, &
+                            Turbine%m_Glue%Mappings, Turbine, ErrStat2, ErrMsg2)
+      if (Failed()) return
+      call FAST_InitInputStateArrays(Turbine%m_Glue%ModData, t_global, Turbine%p_FAST%DT, Turbine, ErrStat2, ErrMsg2)
+      if (Failed()) return
+      call Glue_CopyTC_State(Turbine%m_Glue%TC%StatePred, Turbine%m_Glue%TC%StateCurr, MESH_NEWCOPY, ErrStat2, ErrMsg2)
+      if (Failed()) return
+      end associate
+   end subroutine ApplyShift
+
+   !> One-revolution sensitivity M = exp(At T) (scaled) from the linearized state matrix at the current state. At is
+   !! A augmented with the speed-trim integral: CtrlOffset = I + 1000 g (Omega - Omega_ref), dI/dt = g (Omega - Omega_ref)/DT.
+   subroutine RevolutionSensitivity(T)
+      REAL(R8Ki), INTENT(IN)  :: T
+      REAL(R8Ki), ALLOCATABLE :: At(:,:), b(:), Tb(:,:), Tbi(:,:), dTb(:,:), Az(:,:)
+      REAL(R8Ki)              :: gain, psiJ
+      INTEGER(IntKi)          :: j
+      associate (CS => Turbine%m_Glue%CS, Lin => Turbine%m_Glue%ModGlue%Lin, Vars => Turbine%m_Glue%ModGlue%Vars)
+      call ModGlue_StateJacobian(Turbine%p_FAST, Turbine%m_Glue, t_global, Turbine, ErrStat2, ErrMsg2)
+      if (Failed()) return
+      allocate(At(n, n), b(nx))
+      At = 0.0_R8Ki
+      At(1:nx, 1:nx) = Lin%dXdx
+      b = 0.0_R8Ki
+      if (HasTrim .and. CS%Acc_iSpd > 0) then
+         do j = 1, size(Vars%u)
+            if ((Turbine%p_FAST%TrimCase == TrimCase_torque .and. Vars%u(j)%Name == 'GenTrq') .or. &
+                (Turbine%p_FAST%TrimCase == TrimCase_pitch  .and. Vars%u(j)%Name == 'BlPitchCom')) then
+               b = b + sum(Lin%dXdu(:, Vars%u(j)%iLoc(1):Vars%u(j)%iLoc(2)), dim=2)
+            end if
+         end do
+      end if
+      if (any(b /= 0.0_R8Ki)) then
+         gain = real(Turbine%SrvD%p(1)%TrimGain, R8Ki)
+         At(1:nx, CS%Acc_iSpd) = At(1:nx, CS%Acc_iSpd) + 1000.0_R8Ki*gain*b
+         At(1:nx, n) = b
+         At(n, CS%Acc_iSpd) = gain/Turbine%p_FAST%DT
+      end if
+      if (CS%Acc_iAz > 0) then
+         At(CS%Acc_iAz, :) = 0.0_R8Ki
+         At(:, CS%Acc_iAz) = 0.0_R8Ki
+      end if
+      ! Scaled: D^-1 At D
+      do j = 1, n
+         At(:, j) = At(:, j)*CS%Acc_scale(j)
+         At(j, :) = At(j, :)/CS%Acc_scale(j)
+      end do
+      if (Turbine%p_FAST%OrbitMBC) then
+         if (.not. allocated(CS%Acc_A)) allocate(CS%Acc_A(n, n))
+         CS%Acc_A = At
+      end if
+      if (Turbine%p_FAST%OrbitMBC .and. allocated(CS%Acc_Trip)) then
+         if (size(CS%Acc_Trip, 2) > 0) then
+            ! one-revolution sensitivity in multi-blade coordinates: rotate the blade states with the rotor
+            psiJ = real(Turbine%ED%y(1)%LSSTipPxa, R8Ki)
+            call MBCMatrices(psiJ, Tb, Tbi, dTb)
+            Az = matmul(Tbi, matmul(At, Tb) - (TwoPi_R8/T)*dTb)
+            call MBCMatrices(real(CS%AzimuthTarget(1), R8Ki), Tb, Tbi, dTb)
+            CS%Acc_M = matmul(Tb, matmul(ExpmTaylor(Az*T), Tbi))
+         else
+            CS%Acc_M = ExpmTaylor(At*T)
+         end if
+      else
+         CS%Acc_M = ExpmTaylor(At*T)
+      end if
+      CS%Acc_HaveM = .true.
+      end associate
+   end subroutine RevolutionSensitivity
+
+   !> Rotating-frame blade-state triplets of the glue state vector (OrbitMBC): states flagged as rotating whose names
+   !! differ only in the blade number (blades 1, 2, 3), with equal scale factors.
+   subroutine BuildTriplets()
+      INTEGER(IntKi)                  :: iv, j, k, m, nt, nb
+      INTEGER(IntKi), ALLOCATABLE     :: idx(:), blade(:), trip(:,:)
+      CHARACTER(LinChanLen), ALLOCATABLE :: key(:)
+      CHARACTER(LinChanLen)           :: nm
+      associate (CS => Turbine%m_Glue%CS, Vars => Turbine%m_Glue%ModGlue%Vars)
+      allocate(idx(nx), blade(nx), key(nx))
+      m = 0
+      nb = 0
+      if (Turbine%p_FAST%CompElast == Module_ED) nb = Turbine%ED%p(1)%NumBl
+      do iv = 1, size(Vars%x)
+         if (.not. MV_HasFlagsAll(Vars%x(iv), VF_RotFrame)) cycle
+         if (.not. allocated(Vars%x(iv)%LinNames)) cycle
+         do j = 1, Vars%x(iv)%Num
+            nm = Vars%x(iv)%LinNames(j)
+            k = index(nm, '(internal DOF index')
+            if (k > 0) nm = nm(1:k-1)
+            k = index(nm, 'blade ')
+            if (k == 0) cycle
+            k = k + 6
+            if (k > len_trim(nm)) cycle
+            if (verify(nm(k:k), '123') /= 0) cycle
+            if (k < len_trim(nm)) then
+               if (verify(nm(k+1:k+1), '0123456789') == 0) cycle
+            end if
+            m = m + 1
+            idx(m) = Vars%x(iv)%iLoc(1) + j - 1
+            blade(m) = ichar(nm(k:k)) - ichar('0')
+            nm(k:k) = '#'
+            key(m) = trim(Num2LStr(Vars%x(iv)%DL%Num))//'|'//trim(Num2LStr(Vars%x(iv)%Field))//'|'// &
+                     trim(Num2LStr(Vars%x(iv)%DerivOrder))//'|'//trim(Num2LStr(merge(1, 0, MV_HasFlagsAll(Vars%x(iv), VF_DerivOrder2))))//'|'//trim(nm)
+         end do
+      end do
+      allocate(trip(3, max(1, m)))
+      nt = 0
+      if (nb == 3) then
+         do k = 1, m
+            if (blade(k) /= 1) cycle
+            trip(:, nt + 1) = 0
+            trip(1, nt + 1) = idx(k)
+            do j = 1, m
+               if (blade(j) == 1 .or. key(j) /= key(k)) cycle
+               trip(blade(j), nt + 1) = idx(j)
+            end do
+            if (any(trip(:, nt + 1) == 0)) cycle
+            if (any(abs(CS%Acc_scale(trip(:, nt + 1)) - CS%Acc_scale(idx(k))) > 1.0e-12_R8Ki*CS%Acc_scale(idx(k)))) cycle
+            nt = nt + 1
+         end do
+      end if
+      allocate(CS%Acc_Trip(3, nt))
+      if (nt > 0) CS%Acc_Trip = trip(:, 1:nt)
+      call WrScr(' Orbit acceleration: '//trim(Num2LStr(nt))//' rotating-frame blade-state triplets in multi-blade coordinates')
+      end associate
+   end subroutine BuildTriplets
+
+   !> Multi-blade transform x = Tb z at azimuth psi (blade b at psi + 2 pi (b-1)/3), its inverse and d Tb / d psi.
+   !! The collective, cosine and sine coordinates of a triplet take the slots of its blade 1, 2 and 3 states.
+   subroutine MBCMatrices(psi, Tb, Tbi, dTb)
+      REAL(R8Ki), INTENT(IN)                 :: psi
+      REAL(R8Ki), ALLOCATABLE, INTENT(INOUT) :: Tb(:,:), Tbi(:,:), dTb(:,:)
+      INTEGER(IntKi)                         :: k, bl, r
+      REAL(R8Ki)                             :: pb
+      if (.not. allocated(Tb))  allocate(Tb(n, n))
+      if (.not. allocated(Tbi)) allocate(Tbi(n, n))
+      if (.not. allocated(dTb)) allocate(dTb(n, n))
+      Tb = 0.0_R8Ki
+      Tbi = 0.0_R8Ki
+      dTb = 0.0_R8Ki
+      do k = 1, n
+         Tb(k, k) = 1.0_R8Ki
+         Tbi(k, k) = 1.0_R8Ki
+      end do
+      associate (Trip => Turbine%m_Glue%CS%Acc_Trip)
+      do k = 1, size(Trip, 2)
+         do bl = 1, 3
+            r = Trip(bl, k)
+            Tb(r, r) = 0.0_R8Ki
+            Tbi(r, r) = 0.0_R8Ki
+         end do
+         do bl = 1, 3
+            r = Trip(bl, k)
+            pb = psi + TwoPi_R8*real(bl - 1, R8Ki)/3.0_R8Ki
+            Tb(r, Trip(1, k)) = 1.0_R8Ki
+            Tb(r, Trip(2, k)) = cos(pb)
+            Tb(r, Trip(3, k)) = sin(pb)
+            dTb(r, Trip(2, k)) = -sin(pb)
+            dTb(r, Trip(3, k)) = cos(pb)
+            Tbi(Trip(1, k), r) = 1.0_R8Ki/3.0_R8Ki
+            Tbi(Trip(2, k), r) = 2.0_R8Ki*cos(pb)/3.0_R8Ki
+            Tbi(Trip(3, k), r) = 2.0_R8Ki*sin(pb)/3.0_R8Ki
+         end do
+      end do
+      end associate
+   end subroutine MBCMatrices
+
+   !> Scaled step c for the state at the azimuth crossing, carried over dt with exp(A dt) (second-order series)
+   function PropagateStep(cin, dt) result(cout)
+      REAL(R8Ki), INTENT(IN) :: cin(:), dt
+      REAL(R8Ki)             :: cout(size(cin)), ac(size(cin))
+      ac = matmul(Turbine%m_Glue%CS%Acc_A, cin)*dt
+      cout = cin + ac + 0.5_R8Ki*dt*matmul(Turbine%m_Glue%CS%Acc_A, ac)
+   end function PropagateStep
+
+   !> Matrix exponential by scaling and squaring with a truncated Taylor series
+   function ExpmTaylor(X) result(E)
+      REAL(R8Ki), INTENT(IN)  :: X(:,:)
+      REAL(R8Ki)              :: E(size(X, 1), size(X, 2))
+      REAL(R8Ki)              :: Y(size(X, 1), size(X, 2)), P(size(X, 1), size(X, 2)), nrm
+      INTEGER(IntKi)          :: s, j, m
+      m = size(X, 1)
+      nrm = maxval(sum(abs(X), dim=2))
+      s = 0
+      if (nrm > 0.5_R8Ki) s = ceiling(log(nrm/0.5_R8Ki)/log(2.0_R8Ki))
+      Y = X/(2.0_R8Ki**s)
+      E = 0.0_R8Ki
+      P = 0.0_R8Ki
+      do j = 1, m
+         E(j, j) = 1.0_R8Ki
+         P(j, j) = 1.0_R8Ki
+      end do
+      do j = 1, 18
+         P = matmul(P, Y)/real(j, R8Ki)
+         E = E + P
+      end do
+      do j = 1, s
+         E = matmul(E, E)
+      end do
+   end function ExpmTaylor
+END SUBROUTINE FAST_OrbitAccel_T
+!----------------------------------------------------------------------------------------------------------------------------------
 SUBROUTINE FAST_Linearize_T(t_initial, n_t_global, Turbine, ErrStat, ErrMsg)
 
    REAL(DbKi),               INTENT(IN   ) :: t_initial           !< initial simulation time (almost always 0)
@@ -6872,6 +7628,13 @@ SUBROUTINE FAST_Linearize_T(t_initial, n_t_global, Turbine, ErrStat, ErrMsg)
          ! If current time is greater than or very close to next linearization time
          if ((t_global > next_lin_time) .or. EqualRealNos(t_global,next_lin_time)) then
 
+            ! Static equilibrium before the first linearization, if requested
+            if (Turbine%p_FAST%LinEquil .and. Turbine%m_Glue%Lin%TimeIndex == 1) then
+               call FAST_SolveEquilibrium_T(t_global, Turbine, ErrStat2, ErrMsg2)
+                  call SetErrStat(ErrStat2, ErrMsg2, ErrStat, ErrMsg, RoutineName)
+                  if (ErrStat >= AbortErrLev) return
+            end if
+
             ! Perform linearization
             call ModGlue_Linearize_OP(Turbine%p_Glue, Turbine%m_Glue, Turbine%y_Glue, &
                                       Turbine%p_FAST, Turbine%m_FAST, Turbine%y_FAST, t_global, Turbine, ErrStat2, ErrMsg2)
@@ -6898,6 +7661,13 @@ SUBROUTINE FAST_Linearize_T(t_initial, n_t_global, Turbine, ErrStat, ErrMsg)
       call ModGlue_CalcSteady(n_t_global, t_global, Turbine%p_Glue, Turbine%m_Glue, Turbine%y_Glue, &
                               Turbine%p_FAST, Turbine%m_FAST, Turbine, ErrStat2, ErrMsg2)
       call SetErrStat(ErrStat2, ErrMsg2, ErrStat, ErrMsg, RoutineName)
+
+      ! Extrapolate towards the periodic steady state, if requested
+      if (Turbine%p_FAST%OrbitAccel > 0 .and. .not. Turbine%m_Glue%CS%FoundSteady .and. ErrStat < AbortErrLev) then
+         call FAST_OrbitAccel_T(t_global, Turbine, ErrStat2, ErrMsg2)
+         call SetErrStat(ErrStat2, ErrMsg2, ErrStat, ErrMsg, RoutineName)
+         if (ErrStat >= AbortErrLev) return
+      end if
 
       ! Save this for use elsewhere in the code
       Turbine%m_FAST%Lin%FoundSteady = Turbine%m_Glue%CS%FoundSteady

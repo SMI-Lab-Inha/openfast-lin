@@ -156,7 +156,8 @@ public ::   FAST_InitInputStateArrays, &
             FAST_ModEnd, &
             FAST_ExtrapInterp, &
             FAST_JacobianPContState, &
-            FAST_JacobianPInput
+            FAST_JacobianPInput, &
+            XfrModToGlueMatrix
 
 contains
 

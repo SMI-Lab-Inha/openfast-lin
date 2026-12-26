@@ -73,6 +73,12 @@ IMPLICIT NONE
     TYPE(WAMIT_InitInputType)  :: WAMIT      !< Initialization data for WAMIT module [-]
     TYPE(WAMIT2_InitInputType)  :: WAMIT2      !< Initialization data for WAMIT2 module [-]
     TYPE(Morison_InitInputType)  :: Morison      !< Initialization data for Morison module [-]
+    INTEGER(IntKi)  :: LinDragMod = 0      !< Linearization of velocity-dependent nonlinear loads (switch) {0: central difference with the default perturbation; 1: harmonic equivalent linearization; 2: stochastic (Gaussian) equivalent linearization of the platform velocity; 3: stochastic equivalent linearization of the relative velocity at the Morison nodes} [used only when linearizing] [-]
+    INTEGER(IntKi)  :: LinDragNQ = 0      !< Number of quadrature points (over the phase for LinDragMod=1; cubed for the six-dimensional Halton rule of LinDragMod=2; per principal direction for LinDragMod=3) [-]
+    REAL(R8Ki) , DIMENSION(1:6)  :: LinDragAmp = 0.0_R8Ki      !< Rigid-body velocity amplitude of the platform reference point (LinDragMod=1) [(m/s, rad/s)]
+    REAL(R8Ki) , DIMENSION(1:6,1:6)  :: LinDragCov = 0.0_R8Ki      !< Rigid-body velocity covariance of the platform reference point (LinDragMod=2) [(m^2/s^2, m rad/s^2, rad^2/s^2)]
+    CHARACTER(1024)  :: LinDragFile      !< Name of the table of relative-velocity covariances at points of the Morison members (LinDragMod=3) [-]
+    REAL(R8Ki) , DIMENSION(:,:), ALLOCATABLE  :: LinDragTab      !< Rows x, y, z, Cxx, Cyy, Czz, Cxy, Cxz, Cyz of the relative-velocity covariance table (LinDragMod=3), (9, number of rows) [(m, m^2/s^2)]
     TYPE(NonlinearFK_InitInputType)  :: NonlinearFK      !< Initialization data for the nonlinear FK module [-]
     LOGICAL  :: Echo = .false.      !< Echo the input files to a file with the same name as the input but with a .echo extension [T/F] [-]
     INTEGER(IntKi)  :: PotMod = 0_IntKi      !< 1 if using WAMIT model, 0 if no potential flow model, or 2 if FIT model [-]
@@ -187,6 +193,10 @@ IMPLICIT NONE
     REAL(ReKi)  :: CYawFilt = 0.0_ReKi      !< Low-pass filter constant for reference platform yaw position PtfmRefY [-]
     INTEGER(IntKi)  :: PtfmXYMod = 0_IntKi      !< X/Y drift mode for the PRP, from the user-specified ExctnDisp applied regardless of potential-flow bodies (0 none, 1 instantaneous, 2 filtered). Used to displace the Morison members when WaveDisp=0 [-]
     REAL(ReKi)  :: CXYFilt = 0.0_ReKi      !< Low-pass filter constant for the PRP x,y drift position (from ExctnCutOff) [-]
+    INTEGER(IntKi)  :: LinDragMod = 0      !< Linearization of velocity-dependent nonlinear loads (switch) {0: central difference; 1: harmonic; 2: stochastic (platform velocity); 3: stochastic (relative velocity at the Morison nodes)} [-]
+    REAL(R8Ki) , DIMENSION(:,:), ALLOCATABLE  :: LinDragDV      !< Quadrature points: rigid-body velocity offsets of the platform reference point (6, number of points) for LinDragMod=1 and 2; standard normal coordinates (number of directions, number of points) for LinDragMod=3 [(m/s, rad/s)]
+    REAL(R8Ki) , DIMENSION(:,:,:), ALLOCATABLE  :: LinDragL      !< Covariance factors of the relative velocity at the Morison mesh nodes, (3, number of directions, number of nodes) (LinDragMod=3) [(m/s)]
+    REAL(R8Ki) , DIMENSION(:), ALLOCATABLE  :: LinDragW      !< Quadrature weights (sum to one) [-]
   END TYPE HydroDyn_ParameterType
 ! =======================
 ! =========  HydroDyn_InputType  =======
@@ -475,6 +485,23 @@ subroutine HydroDyn_CopyInputFile(SrcInputFileData, DstInputFileData, CtrlCode, 
    call Morison_CopyInitInput(SrcInputFileData%Morison, DstInputFileData%Morison, CtrlCode, ErrStat2, ErrMsg2)
    call SetErrStat(ErrStat2, ErrMsg2, ErrStat, ErrMsg, RoutineName)
    if (ErrStat >= AbortErrLev) return
+   DstInputFileData%LinDragMod = SrcInputFileData%LinDragMod
+   DstInputFileData%LinDragNQ = SrcInputFileData%LinDragNQ
+   DstInputFileData%LinDragAmp = SrcInputFileData%LinDragAmp
+   DstInputFileData%LinDragCov = SrcInputFileData%LinDragCov
+   DstInputFileData%LinDragFile = SrcInputFileData%LinDragFile
+   if (allocated(SrcInputFileData%LinDragTab)) then
+      LB(1:2) = lbound(SrcInputFileData%LinDragTab)
+      UB(1:2) = ubound(SrcInputFileData%LinDragTab)
+      if (.not. allocated(DstInputFileData%LinDragTab)) then
+         allocate(DstInputFileData%LinDragTab(LB(1):UB(1),LB(2):UB(2)), stat=ErrStat2)
+         if (ErrStat2 /= 0) then
+            call SetErrStat(ErrID_Fatal, 'Error allocating DstInputFileData%LinDragTab.', ErrStat, ErrMsg, RoutineName)
+            return
+         end if
+      end if
+      DstInputFileData%LinDragTab = SrcInputFileData%LinDragTab
+   end if
    call NonlinearFK_CopyInitInput(SrcInputFileData%NonlinearFK, DstInputFileData%NonlinearFK, CtrlCode, ErrStat2, ErrMsg2)
    call SetErrStat(ErrStat2, ErrMsg2, ErrStat, ErrMsg, RoutineName)
    if (ErrStat >= AbortErrLev) return
@@ -579,6 +606,9 @@ subroutine HydroDyn_DestroyInputFile(InputFileData, ErrStat, ErrMsg)
    call SetErrStat(ErrStat2, ErrMsg2, ErrStat, ErrMsg, RoutineName)
    call Morison_DestroyInitInput(InputFileData%Morison, ErrStat2, ErrMsg2)
    call SetErrStat(ErrStat2, ErrMsg2, ErrStat, ErrMsg, RoutineName)
+   if (allocated(InputFileData%LinDragTab)) then
+      deallocate(InputFileData%LinDragTab)
+   end if
    call NonlinearFK_DestroyInitInput(InputFileData%NonlinearFK, ErrStat2, ErrMsg2)
    call SetErrStat(ErrStat2, ErrMsg2, ErrStat, ErrMsg, RoutineName)
    if (allocated(InputFileData%UserOutputs)) then
@@ -620,6 +650,12 @@ subroutine HydroDyn_PackInputFile(RF, Indata)
    call WAMIT_PackInitInput(RF, InData%WAMIT) 
    call WAMIT2_PackInitInput(RF, InData%WAMIT2) 
    call Morison_PackInitInput(RF, InData%Morison) 
+   call RegPack(RF, InData%LinDragMod)
+   call RegPack(RF, InData%LinDragNQ)
+   call RegPack(RF, InData%LinDragAmp)
+   call RegPack(RF, InData%LinDragCov)
+   call RegPack(RF, InData%LinDragFile)
+   call RegPackAlloc(RF, InData%LinDragTab)
    call NonlinearFK_PackInitInput(RF, InData%NonlinearFK) 
    call RegPack(RF, InData%Echo)
    call RegPack(RF, InData%PotMod)
@@ -672,6 +708,12 @@ subroutine HydroDyn_UnPackInputFile(RF, OutData)
    call WAMIT_UnpackInitInput(RF, OutData%WAMIT) ! WAMIT 
    call WAMIT2_UnpackInitInput(RF, OutData%WAMIT2) ! WAMIT2 
    call Morison_UnpackInitInput(RF, OutData%Morison) ! Morison 
+   call RegUnpack(RF, OutData%LinDragMod); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%LinDragNQ); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%LinDragAmp); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%LinDragCov); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%LinDragFile); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpackAlloc(RF, OutData%LinDragTab); if (RegCheckErr(RF, RoutineName)) return
    call NonlinearFK_UnpackInitInput(RF, OutData%NonlinearFK) ! NonlinearFK 
    call RegUnpack(RF, OutData%Echo); if (RegCheckErr(RF, RoutineName)) return
    call RegUnpack(RF, OutData%PotMod); if (RegCheckErr(RF, RoutineName)) return
@@ -1508,6 +1550,43 @@ subroutine HydroDyn_CopyParam(SrcParamData, DstParamData, CtrlCode, ErrStat, Err
    DstParamData%CYawFilt = SrcParamData%CYawFilt
    DstParamData%PtfmXYMod = SrcParamData%PtfmXYMod
    DstParamData%CXYFilt = SrcParamData%CXYFilt
+   DstParamData%LinDragMod = SrcParamData%LinDragMod
+   if (allocated(SrcParamData%LinDragDV)) then
+      LB(1:2) = lbound(SrcParamData%LinDragDV)
+      UB(1:2) = ubound(SrcParamData%LinDragDV)
+      if (.not. allocated(DstParamData%LinDragDV)) then
+         allocate(DstParamData%LinDragDV(LB(1):UB(1),LB(2):UB(2)), stat=ErrStat2)
+         if (ErrStat2 /= 0) then
+            call SetErrStat(ErrID_Fatal, 'Error allocating DstParamData%LinDragDV.', ErrStat, ErrMsg, RoutineName)
+            return
+         end if
+      end if
+      DstParamData%LinDragDV = SrcParamData%LinDragDV
+   end if
+   if (allocated(SrcParamData%LinDragL)) then
+      LB(1:3) = lbound(SrcParamData%LinDragL)
+      UB(1:3) = ubound(SrcParamData%LinDragL)
+      if (.not. allocated(DstParamData%LinDragL)) then
+         allocate(DstParamData%LinDragL(LB(1):UB(1),LB(2):UB(2),LB(3):UB(3)), stat=ErrStat2)
+         if (ErrStat2 /= 0) then
+            call SetErrStat(ErrID_Fatal, 'Error allocating DstParamData%LinDragL.', ErrStat, ErrMsg, RoutineName)
+            return
+         end if
+      end if
+      DstParamData%LinDragL = SrcParamData%LinDragL
+   end if
+   if (allocated(SrcParamData%LinDragW)) then
+      LB(1:1) = lbound(SrcParamData%LinDragW)
+      UB(1:1) = ubound(SrcParamData%LinDragW)
+      if (.not. allocated(DstParamData%LinDragW)) then
+         allocate(DstParamData%LinDragW(LB(1):UB(1)), stat=ErrStat2)
+         if (ErrStat2 /= 0) then
+            call SetErrStat(ErrID_Fatal, 'Error allocating DstParamData%LinDragW.', ErrStat, ErrMsg, RoutineName)
+            return
+         end if
+      end if
+      DstParamData%LinDragW = SrcParamData%LinDragW
+   end if
 end subroutine
 
 subroutine HydroDyn_DestroyParam(ParamData, ErrStat, ErrMsg)
@@ -1571,6 +1650,15 @@ subroutine HydroDyn_DestroyParam(ParamData, ErrStat, ErrMsg)
       deallocate(ParamData%OutParam)
    end if
    nullify(ParamData%WaveField)
+   if (allocated(ParamData%LinDragDV)) then
+      deallocate(ParamData%LinDragDV)
+   end if
+   if (allocated(ParamData%LinDragL)) then
+      deallocate(ParamData%LinDragL)
+   end if
+   if (allocated(ParamData%LinDragW)) then
+      deallocate(ParamData%LinDragW)
+   end if
 end subroutine
 
 subroutine HydroDyn_PackParam(RF, Indata)
@@ -1648,6 +1736,10 @@ subroutine HydroDyn_PackParam(RF, Indata)
    call RegPack(RF, InData%CYawFilt)
    call RegPack(RF, InData%PtfmXYMod)
    call RegPack(RF, InData%CXYFilt)
+   call RegPack(RF, InData%LinDragMod)
+   call RegPackAlloc(RF, InData%LinDragDV)
+   call RegPackAlloc(RF, InData%LinDragL)
+   call RegPackAlloc(RF, InData%LinDragW)
    if (RegCheckErr(RF, RoutineName)) return
 end subroutine
 
@@ -1752,6 +1844,10 @@ subroutine HydroDyn_UnPackParam(RF, OutData)
    call RegUnpack(RF, OutData%CYawFilt); if (RegCheckErr(RF, RoutineName)) return
    call RegUnpack(RF, OutData%PtfmXYMod); if (RegCheckErr(RF, RoutineName)) return
    call RegUnpack(RF, OutData%CXYFilt); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%LinDragMod); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpackAlloc(RF, OutData%LinDragDV); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpackAlloc(RF, OutData%LinDragL); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpackAlloc(RF, OutData%LinDragW); if (RegCheckErr(RF, RoutineName)) return
 end subroutine
 
 subroutine HydroDyn_CopyInput(SrcInputData, DstInputData, CtrlCode, ErrStat, ErrMsg)

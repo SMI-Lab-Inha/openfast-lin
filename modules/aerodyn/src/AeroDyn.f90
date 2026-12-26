@@ -7318,7 +7318,7 @@ subroutine AD_InitVars(iR, u, p, x, z, OtherState, y, m, InitOut, InputFileData,
             call MV_AddVar(InitOut%Vars%x, "DBEMT%Element%vind", FieldScalar, &
                            DatLoc(AD_x_BEMT_DBEMT_element_vind, i, j), &
                            Num=2, &
-                           Flags=ior(VF_DerivOrder2, VF_RotFrame), &
+                           Flags=ior(VF_DerivOrder1, VF_RotFrame), &
                            Perturb=Perturb, &
                            LinNames=[DBEMTLinName(j, i, "axial", .false.), &
                                      DBEMTLinName(j, i, "tangential", .false.)])
@@ -7329,7 +7329,7 @@ subroutine AD_InitVars(iR, u, p, x, z, OtherState, y, m, InitOut, InputFileData,
             call MV_AddVar(InitOut%Vars%x, "DBEMT%Element%vind_1", FieldScalar, &
                            DatLoc(AD_x_BEMT_DBEMT_element_vind_1, i, j), &
                            Num=2, &
-                           Flags=ior(VF_DerivOrder2, VF_RotFrame), &
+                           Flags=ior(VF_DerivOrder1, VF_RotFrame), &
                            Perturb=Perturb, &
                            LinNames=[DBEMTLinName(j, i, "axial", .true.), &
                                      DBEMTLinName(j, i, "tangential", .true.)])
@@ -7520,12 +7520,16 @@ subroutine AD_InitVars(iR, u, p, x, z, OtherState, y, m, InitOut, InputFileData,
 
 contains
 
-   character(LinChanLen) function DBEMTLinName(BladeNum, NodeNum, Direction, Deriv)
+   ! The continuous DBEMT model (DBEMT_Mod=3) is two first-order filters in series: vind_1 is the
+   ! intermediate (reduced) induced velocity, not the time derivative of vind (see DBEMT_CalcContStateDeriv).
+   ! Both states are therefore first order; labelling vind_1 as a derivative makes multi-blade coordinate
+   ! transforms apply the second-order (displacement/velocity) form, which is not a similarity transform here.
+   character(LinChanLen) function DBEMTLinName(BladeNum, NodeNum, Direction, Intermediate)
       integer(IntKi), intent(in) :: BladeNum, NodeNum
       character(*), intent(in)   :: Direction
-      logical, intent(in)        :: Deriv
+      logical, intent(in)        :: Intermediate
       DBEMTLinName = 'vind ('//trim(Direction)//') at blade '//trim(Num2LStr(BladeNum))//', node '//trim(Num2LStr(NodeNum))//', m/s'
-      if (Deriv) DBEMTLinName = 'First time derivative of '//trim(DBEMTLinName)//"/s"
+      if (Intermediate) DBEMTLinName = 'intermediate '//trim(DBEMTLinName)
    end function
 
    pure integer(IntKi) function OutParamFlags(ind)

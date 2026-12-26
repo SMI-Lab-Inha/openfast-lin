@@ -171,6 +171,31 @@ IMPLICIT NONE
     REAL(R8Ki) , DIMENSION(:), ALLOCATABLE  :: y_interp      !< output values interpolated to target azimuth [-]
     REAL(R8Ki) , DIMENSION(:), ALLOCATABLE  :: y_diff      !< difference between outputs from current and previous rotation [-]
     REAL(R8Ki) , DIMENSION(:), ALLOCATABLE  :: y_ref      !< reference output values for error calculation [-]
+    LOGICAL  :: RevStart = .false.      !< A rotor revolution started at this step (first target azimuth processed) [-]
+    REAL(R8Ki)  :: RevFrac = 0.0_R8Ki      !< Fraction of the last step at which the first target azimuth was crossed [-]
+    LOGICAL  :: Acc_HavePrev = .false.      !< Orbit acceleration: state at the previous step is available [-]
+    LOGICAL  :: Acc_HaveStart = .false.      !< Orbit acceleration: state at the start of the revolution is available [-]
+    INTEGER(IntKi)  :: Acc_nHist = 0_IntKi      !< Orbit acceleration: number of stored differences [-]
+    INTEGER(IntKi)  :: Acc_iAz = 0_IntKi      !< Orbit acceleration: index of the rotor azimuth state (excluded), 0 if none [-]
+    REAL(R8Ki) , DIMENSION(:), ALLOCATABLE  :: Acc_xPrev      !< Orbit acceleration: state vector at the previous step (glue states, trim integral) [-]
+    REAL(R8Ki) , DIMENSION(:), ALLOCATABLE  :: Acc_xStart      !< Orbit acceleration: state at the start of the current revolution [-]
+    REAL(R8Ki) , DIMENSION(:), ALLOCATABLE  :: Acc_fPrev      !< Orbit acceleration: previous scaled residual [-]
+    REAL(R8Ki) , DIMENSION(:), ALLOCATABLE  :: Acc_gPrev      !< Orbit acceleration: previous scaled map value [-]
+    REAL(R8Ki) , DIMENSION(:,:), ALLOCATABLE  :: Acc_dF      !< Orbit acceleration: residual differences (state, memory) [-]
+    REAL(R8Ki) , DIMENSION(:,:), ALLOCATABLE  :: Acc_dG      !< Orbit acceleration: map-value differences (state, memory) [-]
+    REAL(R8Ki) , DIMENSION(:), ALLOCATABLE  :: Acc_scale      !< Orbit acceleration: state scale factors [-]
+    LOGICAL  :: Acc_Active = .false.      !< Orbit acceleration: extrapolation enabled (residual contracting) [-]
+    LOGICAL  :: Acc_Stepped = .false.      !< Orbit acceleration: an extrapolation was applied at the start of this revolution [-]
+    REAL(R8Ki)  :: Acc_resPrev = 0.0_R8Ki      !< Orbit acceleration: residual of the previous revolution [-]
+    REAL(R8Ki)  :: Acc_resStep = 0.0_R8Ki      !< Orbit acceleration: residual when the last extrapolation was applied [-]
+    REAL(R8Ki)  :: Acc_cap = 0.0_R8Ki      !< Orbit acceleration: largest step relative to the residual [-]
+    REAL(R8Ki) , DIMENSION(:), ALLOCATABLE  :: Acc_xRestore      !< Orbit acceleration: state before the last extrapolation [-]
+    LOGICAL  :: Acc_HaveM = .false.      !< Orbit Newton: revolution sensitivity available [-]
+    REAL(R8Ki) , DIMENSION(:,:), ALLOCATABLE  :: Acc_M      !< Orbit Newton: one-revolution state sensitivity (scaled) [-]
+    REAL(DbKi)  :: Acc_tStart = 0.0_R8Ki      !< Orbit acceleration: time at the start of the current revolution [-]
+    INTEGER(IntKi)  :: Acc_iSpd = 0_IntKi      !< Orbit Newton: index of the rotor-speed state, 0 if none [-]
+    REAL(R8Ki) , DIMENSION(:,:), ALLOCATABLE  :: Acc_A      !< Orbit Newton: augmented state matrix (scaled, rotating frame) of the last sensitivity [-]
+    INTEGER(IntKi) , DIMENSION(:,:), ALLOCATABLE  :: Acc_Trip      !< Orbit Newton: state indices of the blade 1, 2, 3 members of each rotating-frame triplet (3, triplet) [-]
   END TYPE Glue_CalcSteady
 ! =======================
 ! =========  AeroMapCase  =======
@@ -1292,6 +1317,152 @@ subroutine Glue_CopyCalcSteady(SrcCalcSteadyData, DstCalcSteadyData, CtrlCode, E
       end if
       DstCalcSteadyData%y_ref = SrcCalcSteadyData%y_ref
    end if
+   DstCalcSteadyData%RevStart = SrcCalcSteadyData%RevStart
+   DstCalcSteadyData%RevFrac = SrcCalcSteadyData%RevFrac
+   DstCalcSteadyData%Acc_HavePrev = SrcCalcSteadyData%Acc_HavePrev
+   DstCalcSteadyData%Acc_HaveStart = SrcCalcSteadyData%Acc_HaveStart
+   DstCalcSteadyData%Acc_nHist = SrcCalcSteadyData%Acc_nHist
+   DstCalcSteadyData%Acc_iAz = SrcCalcSteadyData%Acc_iAz
+   if (allocated(SrcCalcSteadyData%Acc_xPrev)) then
+      LB(1:1) = lbound(SrcCalcSteadyData%Acc_xPrev)
+      UB(1:1) = ubound(SrcCalcSteadyData%Acc_xPrev)
+      if (.not. allocated(DstCalcSteadyData%Acc_xPrev)) then
+         allocate(DstCalcSteadyData%Acc_xPrev(LB(1):UB(1)), stat=ErrStat2)
+         if (ErrStat2 /= 0) then
+            call SetErrStat(ErrID_Fatal, 'Error allocating DstCalcSteadyData%Acc_xPrev.', ErrStat, ErrMsg, RoutineName)
+            return
+         end if
+      end if
+      DstCalcSteadyData%Acc_xPrev = SrcCalcSteadyData%Acc_xPrev
+   end if
+   if (allocated(SrcCalcSteadyData%Acc_xStart)) then
+      LB(1:1) = lbound(SrcCalcSteadyData%Acc_xStart)
+      UB(1:1) = ubound(SrcCalcSteadyData%Acc_xStart)
+      if (.not. allocated(DstCalcSteadyData%Acc_xStart)) then
+         allocate(DstCalcSteadyData%Acc_xStart(LB(1):UB(1)), stat=ErrStat2)
+         if (ErrStat2 /= 0) then
+            call SetErrStat(ErrID_Fatal, 'Error allocating DstCalcSteadyData%Acc_xStart.', ErrStat, ErrMsg, RoutineName)
+            return
+         end if
+      end if
+      DstCalcSteadyData%Acc_xStart = SrcCalcSteadyData%Acc_xStart
+   end if
+   if (allocated(SrcCalcSteadyData%Acc_fPrev)) then
+      LB(1:1) = lbound(SrcCalcSteadyData%Acc_fPrev)
+      UB(1:1) = ubound(SrcCalcSteadyData%Acc_fPrev)
+      if (.not. allocated(DstCalcSteadyData%Acc_fPrev)) then
+         allocate(DstCalcSteadyData%Acc_fPrev(LB(1):UB(1)), stat=ErrStat2)
+         if (ErrStat2 /= 0) then
+            call SetErrStat(ErrID_Fatal, 'Error allocating DstCalcSteadyData%Acc_fPrev.', ErrStat, ErrMsg, RoutineName)
+            return
+         end if
+      end if
+      DstCalcSteadyData%Acc_fPrev = SrcCalcSteadyData%Acc_fPrev
+   end if
+   if (allocated(SrcCalcSteadyData%Acc_gPrev)) then
+      LB(1:1) = lbound(SrcCalcSteadyData%Acc_gPrev)
+      UB(1:1) = ubound(SrcCalcSteadyData%Acc_gPrev)
+      if (.not. allocated(DstCalcSteadyData%Acc_gPrev)) then
+         allocate(DstCalcSteadyData%Acc_gPrev(LB(1):UB(1)), stat=ErrStat2)
+         if (ErrStat2 /= 0) then
+            call SetErrStat(ErrID_Fatal, 'Error allocating DstCalcSteadyData%Acc_gPrev.', ErrStat, ErrMsg, RoutineName)
+            return
+         end if
+      end if
+      DstCalcSteadyData%Acc_gPrev = SrcCalcSteadyData%Acc_gPrev
+   end if
+   if (allocated(SrcCalcSteadyData%Acc_dF)) then
+      LB(1:2) = lbound(SrcCalcSteadyData%Acc_dF)
+      UB(1:2) = ubound(SrcCalcSteadyData%Acc_dF)
+      if (.not. allocated(DstCalcSteadyData%Acc_dF)) then
+         allocate(DstCalcSteadyData%Acc_dF(LB(1):UB(1),LB(2):UB(2)), stat=ErrStat2)
+         if (ErrStat2 /= 0) then
+            call SetErrStat(ErrID_Fatal, 'Error allocating DstCalcSteadyData%Acc_dF.', ErrStat, ErrMsg, RoutineName)
+            return
+         end if
+      end if
+      DstCalcSteadyData%Acc_dF = SrcCalcSteadyData%Acc_dF
+   end if
+   if (allocated(SrcCalcSteadyData%Acc_dG)) then
+      LB(1:2) = lbound(SrcCalcSteadyData%Acc_dG)
+      UB(1:2) = ubound(SrcCalcSteadyData%Acc_dG)
+      if (.not. allocated(DstCalcSteadyData%Acc_dG)) then
+         allocate(DstCalcSteadyData%Acc_dG(LB(1):UB(1),LB(2):UB(2)), stat=ErrStat2)
+         if (ErrStat2 /= 0) then
+            call SetErrStat(ErrID_Fatal, 'Error allocating DstCalcSteadyData%Acc_dG.', ErrStat, ErrMsg, RoutineName)
+            return
+         end if
+      end if
+      DstCalcSteadyData%Acc_dG = SrcCalcSteadyData%Acc_dG
+   end if
+   if (allocated(SrcCalcSteadyData%Acc_scale)) then
+      LB(1:1) = lbound(SrcCalcSteadyData%Acc_scale)
+      UB(1:1) = ubound(SrcCalcSteadyData%Acc_scale)
+      if (.not. allocated(DstCalcSteadyData%Acc_scale)) then
+         allocate(DstCalcSteadyData%Acc_scale(LB(1):UB(1)), stat=ErrStat2)
+         if (ErrStat2 /= 0) then
+            call SetErrStat(ErrID_Fatal, 'Error allocating DstCalcSteadyData%Acc_scale.', ErrStat, ErrMsg, RoutineName)
+            return
+         end if
+      end if
+      DstCalcSteadyData%Acc_scale = SrcCalcSteadyData%Acc_scale
+   end if
+   DstCalcSteadyData%Acc_Active = SrcCalcSteadyData%Acc_Active
+   DstCalcSteadyData%Acc_Stepped = SrcCalcSteadyData%Acc_Stepped
+   DstCalcSteadyData%Acc_resPrev = SrcCalcSteadyData%Acc_resPrev
+   DstCalcSteadyData%Acc_resStep = SrcCalcSteadyData%Acc_resStep
+   DstCalcSteadyData%Acc_cap = SrcCalcSteadyData%Acc_cap
+   if (allocated(SrcCalcSteadyData%Acc_xRestore)) then
+      LB(1:1) = lbound(SrcCalcSteadyData%Acc_xRestore)
+      UB(1:1) = ubound(SrcCalcSteadyData%Acc_xRestore)
+      if (.not. allocated(DstCalcSteadyData%Acc_xRestore)) then
+         allocate(DstCalcSteadyData%Acc_xRestore(LB(1):UB(1)), stat=ErrStat2)
+         if (ErrStat2 /= 0) then
+            call SetErrStat(ErrID_Fatal, 'Error allocating DstCalcSteadyData%Acc_xRestore.', ErrStat, ErrMsg, RoutineName)
+            return
+         end if
+      end if
+      DstCalcSteadyData%Acc_xRestore = SrcCalcSteadyData%Acc_xRestore
+   end if
+   DstCalcSteadyData%Acc_HaveM = SrcCalcSteadyData%Acc_HaveM
+   if (allocated(SrcCalcSteadyData%Acc_M)) then
+      LB(1:2) = lbound(SrcCalcSteadyData%Acc_M)
+      UB(1:2) = ubound(SrcCalcSteadyData%Acc_M)
+      if (.not. allocated(DstCalcSteadyData%Acc_M)) then
+         allocate(DstCalcSteadyData%Acc_M(LB(1):UB(1),LB(2):UB(2)), stat=ErrStat2)
+         if (ErrStat2 /= 0) then
+            call SetErrStat(ErrID_Fatal, 'Error allocating DstCalcSteadyData%Acc_M.', ErrStat, ErrMsg, RoutineName)
+            return
+         end if
+      end if
+      DstCalcSteadyData%Acc_M = SrcCalcSteadyData%Acc_M
+   end if
+   DstCalcSteadyData%Acc_tStart = SrcCalcSteadyData%Acc_tStart
+   DstCalcSteadyData%Acc_iSpd = SrcCalcSteadyData%Acc_iSpd
+   if (allocated(SrcCalcSteadyData%Acc_A)) then
+      LB(1:2) = lbound(SrcCalcSteadyData%Acc_A)
+      UB(1:2) = ubound(SrcCalcSteadyData%Acc_A)
+      if (.not. allocated(DstCalcSteadyData%Acc_A)) then
+         allocate(DstCalcSteadyData%Acc_A(LB(1):UB(1),LB(2):UB(2)), stat=ErrStat2)
+         if (ErrStat2 /= 0) then
+            call SetErrStat(ErrID_Fatal, 'Error allocating DstCalcSteadyData%Acc_A.', ErrStat, ErrMsg, RoutineName)
+            return
+         end if
+      end if
+      DstCalcSteadyData%Acc_A = SrcCalcSteadyData%Acc_A
+   end if
+   if (allocated(SrcCalcSteadyData%Acc_Trip)) then
+      LB(1:2) = lbound(SrcCalcSteadyData%Acc_Trip)
+      UB(1:2) = ubound(SrcCalcSteadyData%Acc_Trip)
+      if (.not. allocated(DstCalcSteadyData%Acc_Trip)) then
+         allocate(DstCalcSteadyData%Acc_Trip(LB(1):UB(1),LB(2):UB(2)), stat=ErrStat2)
+         if (ErrStat2 /= 0) then
+            call SetErrStat(ErrID_Fatal, 'Error allocating DstCalcSteadyData%Acc_Trip.', ErrStat, ErrMsg, RoutineName)
+            return
+         end if
+      end if
+      DstCalcSteadyData%Acc_Trip = SrcCalcSteadyData%Acc_Trip
+   end if
 end subroutine
 
 subroutine Glue_DestroyCalcSteady(CalcSteadyData, ErrStat, ErrMsg)
@@ -1322,6 +1493,39 @@ subroutine Glue_DestroyCalcSteady(CalcSteadyData, ErrStat, ErrMsg)
    if (allocated(CalcSteadyData%y_ref)) then
       deallocate(CalcSteadyData%y_ref)
    end if
+   if (allocated(CalcSteadyData%Acc_xPrev)) then
+      deallocate(CalcSteadyData%Acc_xPrev)
+   end if
+   if (allocated(CalcSteadyData%Acc_xStart)) then
+      deallocate(CalcSteadyData%Acc_xStart)
+   end if
+   if (allocated(CalcSteadyData%Acc_fPrev)) then
+      deallocate(CalcSteadyData%Acc_fPrev)
+   end if
+   if (allocated(CalcSteadyData%Acc_gPrev)) then
+      deallocate(CalcSteadyData%Acc_gPrev)
+   end if
+   if (allocated(CalcSteadyData%Acc_dF)) then
+      deallocate(CalcSteadyData%Acc_dF)
+   end if
+   if (allocated(CalcSteadyData%Acc_dG)) then
+      deallocate(CalcSteadyData%Acc_dG)
+   end if
+   if (allocated(CalcSteadyData%Acc_scale)) then
+      deallocate(CalcSteadyData%Acc_scale)
+   end if
+   if (allocated(CalcSteadyData%Acc_xRestore)) then
+      deallocate(CalcSteadyData%Acc_xRestore)
+   end if
+   if (allocated(CalcSteadyData%Acc_M)) then
+      deallocate(CalcSteadyData%Acc_M)
+   end if
+   if (allocated(CalcSteadyData%Acc_A)) then
+      deallocate(CalcSteadyData%Acc_A)
+   end if
+   if (allocated(CalcSteadyData%Acc_Trip)) then
+      deallocate(CalcSteadyData%Acc_Trip)
+   end if
 end subroutine
 
 subroutine Glue_PackCalcSteady(RF, Indata)
@@ -1342,6 +1546,31 @@ subroutine Glue_PackCalcSteady(RF, Indata)
    call RegPackAlloc(RF, InData%y_interp)
    call RegPackAlloc(RF, InData%y_diff)
    call RegPackAlloc(RF, InData%y_ref)
+   call RegPack(RF, InData%RevStart)
+   call RegPack(RF, InData%RevFrac)
+   call RegPack(RF, InData%Acc_HavePrev)
+   call RegPack(RF, InData%Acc_HaveStart)
+   call RegPack(RF, InData%Acc_nHist)
+   call RegPack(RF, InData%Acc_iAz)
+   call RegPackAlloc(RF, InData%Acc_xPrev)
+   call RegPackAlloc(RF, InData%Acc_xStart)
+   call RegPackAlloc(RF, InData%Acc_fPrev)
+   call RegPackAlloc(RF, InData%Acc_gPrev)
+   call RegPackAlloc(RF, InData%Acc_dF)
+   call RegPackAlloc(RF, InData%Acc_dG)
+   call RegPackAlloc(RF, InData%Acc_scale)
+   call RegPack(RF, InData%Acc_Active)
+   call RegPack(RF, InData%Acc_Stepped)
+   call RegPack(RF, InData%Acc_resPrev)
+   call RegPack(RF, InData%Acc_resStep)
+   call RegPack(RF, InData%Acc_cap)
+   call RegPackAlloc(RF, InData%Acc_xRestore)
+   call RegPack(RF, InData%Acc_HaveM)
+   call RegPackAlloc(RF, InData%Acc_M)
+   call RegPack(RF, InData%Acc_tStart)
+   call RegPack(RF, InData%Acc_iSpd)
+   call RegPackAlloc(RF, InData%Acc_A)
+   call RegPackAlloc(RF, InData%Acc_Trip)
    if (RegCheckErr(RF, RoutineName)) return
 end subroutine
 
@@ -1366,6 +1595,31 @@ subroutine Glue_UnPackCalcSteady(RF, OutData)
    call RegUnpackAlloc(RF, OutData%y_interp); if (RegCheckErr(RF, RoutineName)) return
    call RegUnpackAlloc(RF, OutData%y_diff); if (RegCheckErr(RF, RoutineName)) return
    call RegUnpackAlloc(RF, OutData%y_ref); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%RevStart); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%RevFrac); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%Acc_HavePrev); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%Acc_HaveStart); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%Acc_nHist); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%Acc_iAz); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpackAlloc(RF, OutData%Acc_xPrev); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpackAlloc(RF, OutData%Acc_xStart); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpackAlloc(RF, OutData%Acc_fPrev); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpackAlloc(RF, OutData%Acc_gPrev); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpackAlloc(RF, OutData%Acc_dF); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpackAlloc(RF, OutData%Acc_dG); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpackAlloc(RF, OutData%Acc_scale); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%Acc_Active); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%Acc_Stepped); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%Acc_resPrev); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%Acc_resStep); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%Acc_cap); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpackAlloc(RF, OutData%Acc_xRestore); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%Acc_HaveM); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpackAlloc(RF, OutData%Acc_M); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%Acc_tStart); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%Acc_iSpd); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpackAlloc(RF, OutData%Acc_A); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpackAlloc(RF, OutData%Acc_Trip); if (RegCheckErr(RF, RoutineName)) return
 end subroutine
 
 subroutine Glue_CopyAeroMapCase(SrcAeroMapCaseData, DstAeroMapCaseData, CtrlCode, ErrStat, ErrMsg)

@@ -221,6 +221,11 @@ IMPLICIT NONE
     REAL(ReKi)  :: TrimGain = 0.0_ReKi      !< Proportional gain for the rotational speed error (>0) [unused if Linearize=False; used only if CalcSteady=True] [rad/(rad/s) for yaw or pitch; Nm/(rad/s) for torque]
     REAL(ReKi)  :: Twr_Kdmp = 0.0_ReKi      !< Damping factor for the tower [unused if Linearize=False; used only if CalcSteady=True] [N/(m/s)]
     REAL(ReKi)  :: Bld_Kdmp = 0.0_ReKi      !< Damping factor for the blades [unused if Linearize=False; used only if CalcSteady=True] [N/(m/s)]
+    LOGICAL  :: LinEquil = .false.      !< Solve for the static equilibrium (Newton iteration on the full-system state derivative) before the first linearization? [parked or idling rotor; used only if Linearize=True and CalcSteady=False] [-]
+    INTEGER(IntKi)  :: OrbitAccel = 0      !< Periodic steady-state acceleration: 0 = off, 1 = Newton shooting with the linearized one-revolution sensitivity, N>1 = Anderson extrapolation from N past revolutions [used only if CalcSteady=True] [-]
+    LOGICAL  :: OrbitMBC = .false.      !< Newton shooting (OrbitAccel=1): one-revolution sensitivity in multi-blade coordinates and steps propagated to the time they are applied [3 blades; used only if CalcSteady=True] [-]
+    REAL(ReKi)  :: LinStepScale = 1.0      !< Scale factor on the finite-difference steps of the module continuous states in linearization [default 1] [-]
+    LOGICAL  :: LinStepCheck = .false.      !< Check the finite-difference Jacobians at the steps h, h/2 and h/4: extrapolate where the function is smooth, report where it is not differentiable [-]
     INTEGER(IntKi)  :: NLinTimes = 0_IntKi      !< Number of LinTimes, or equally-spaced azimuth steps in periodic linearized model (>0)[unused if Linearize=False] [-]
     REAL(DbKi)  :: AzimDelta = 0.0_R8Ki      !< difference between two consecutive azimuth positions in CalcSteady algorithm [rad]
     INTEGER(IntKi)  :: LinInputs = 0_IntKi      !< Inputs included in linearization (switch) {0=none; 1=standard; 2=all module inputs (debug)} [unused if Linearize=False] [-]
@@ -1275,6 +1280,11 @@ subroutine FAST_CopyParam(SrcParamData, DstParamData, CtrlCode, ErrStat, ErrMsg)
    DstParamData%TrimGain = SrcParamData%TrimGain
    DstParamData%Twr_Kdmp = SrcParamData%Twr_Kdmp
    DstParamData%Bld_Kdmp = SrcParamData%Bld_Kdmp
+   DstParamData%LinEquil = SrcParamData%LinEquil
+   DstParamData%OrbitAccel = SrcParamData%OrbitAccel
+   DstParamData%OrbitMBC = SrcParamData%OrbitMBC
+   DstParamData%LinStepScale = SrcParamData%LinStepScale
+   DstParamData%LinStepCheck = SrcParamData%LinStepCheck
    DstParamData%NLinTimes = SrcParamData%NLinTimes
    DstParamData%AzimDelta = SrcParamData%AzimDelta
    DstParamData%LinInputs = SrcParamData%LinInputs
@@ -1471,6 +1481,11 @@ subroutine FAST_PackParam(RF, Indata)
    call RegPack(RF, InData%TrimGain)
    call RegPack(RF, InData%Twr_Kdmp)
    call RegPack(RF, InData%Bld_Kdmp)
+   call RegPack(RF, InData%LinEquil)
+   call RegPack(RF, InData%OrbitAccel)
+   call RegPack(RF, InData%OrbitMBC)
+   call RegPack(RF, InData%LinStepScale)
+   call RegPack(RF, InData%LinStepCheck)
    call RegPack(RF, InData%NLinTimes)
    call RegPack(RF, InData%AzimDelta)
    call RegPack(RF, InData%LinInputs)
@@ -1595,6 +1610,11 @@ subroutine FAST_UnPackParam(RF, OutData)
    call RegUnpack(RF, OutData%TrimGain); if (RegCheckErr(RF, RoutineName)) return
    call RegUnpack(RF, OutData%Twr_Kdmp); if (RegCheckErr(RF, RoutineName)) return
    call RegUnpack(RF, OutData%Bld_Kdmp); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%LinEquil); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%OrbitAccel); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%OrbitMBC); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%LinStepScale); if (RegCheckErr(RF, RoutineName)) return
+   call RegUnpack(RF, OutData%LinStepCheck); if (RegCheckErr(RF, RoutineName)) return
    call RegUnpack(RF, OutData%NLinTimes); if (RegCheckErr(RF, RoutineName)) return
    call RegUnpack(RF, OutData%AzimDelta); if (RegCheckErr(RF, RoutineName)) return
    call RegUnpack(RF, OutData%LinInputs); if (RegCheckErr(RF, RoutineName)) return

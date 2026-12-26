@@ -88,6 +88,8 @@ SUBROUTINE HydroDyn_ParseInput( InputFileName, OutRootName, FileInfo_In, InputFi
    INTEGER, ALLOCATABLE                         :: tmpArray(:)          ! Temporary array storage of the joint output list
    REAL(ReKi), ALLOCATABLE                      :: tmpReArray(:)        ! Temporary array storage of the joint output list
    INTEGER(IntKi)                               :: CurLine              !< Current entry in FileInfo_In%Lines array
+   REAL(R8Ki)                                   :: LinDragRow(6)        !< One row of the equivalent-linearization input
+   CHARACTER(1024)                              :: TmpPath              !< Path of the input file
    INTEGER(IntKi)                               :: ErrStat2
    CHARACTER(ErrMsgLen)                         :: ErrMsg2
    CHARACTER(*),  PARAMETER                     :: RoutineName = 'HydroDyn_ParaseInput'
@@ -1260,7 +1262,52 @@ SUBROUTINE HydroDyn_ParseInput( InputFileName, OutRootName, FileInfo_In, InputFi
    call ReadOutputListFromFileInfo( FileInfo_In, CurLine, InputFileData%UserOutputs, InputFileData%NUserOutputs, ErrStat2, ErrMsg2, UnEc )
          if (Failed()) return;
 
-   
+   !-------------------------------------------------------------------------------------------------
+   ! Optional section after the output list: equivalent linearization of velocity-dependent
+   ! nonlinear loads (viscous drag). Absent section = central difference (LinDragMod = 0).
+   !-------------------------------------------------------------------------------------------------
+   InputFileData%LinDragMod = 0
+   InputFileData%LinDragNQ  = 0
+   InputFileData%LinDragAmp = 0.0_R8Ki
+   InputFileData%LinDragCov = 0.0_R8Ki
+   do while (CurLine <= FileInfo_In%NumLines)
+      if (index(FileInfo_In%Lines(CurLine), 'LinDragMod') > 0) exit
+      CurLine = CurLine + 1
+   end do
+   if (CurLine <= FileInfo_In%NumLines) then
+         ! LinDragMod - Linearization of velocity-dependent nonlinear loads (switch)
+      call ParseVar( FileInfo_In, CurLine, 'LinDragMod', InputFileData%LinDragMod, ErrStat2, ErrMsg2, UnEc )
+         if (Failed()) return;
+         ! LinDragNQ - Number of quadrature points
+      call ParseVar( FileInfo_In, CurLine, 'LinDragNQ', InputFileData%LinDragNQ, ErrStat2, ErrMsg2, UnEc )
+         if (Failed()) return;
+      select case (InputFileData%LinDragMod)
+      case (1)
+            ! LinDragAmp - Rigid-body velocity amplitude of the platform reference point (6 values)
+         call ParseAry( FileInfo_In, CurLine, 'LinDragAmp', LinDragRow, 6, ErrStat2, ErrMsg2, UnEc )
+            if (Failed()) return;
+         InputFileData%LinDragAmp = LinDragRow
+      case (2)
+            ! LinDragCov - Rigid-body velocity covariance of the platform reference point (6 rows of 6)
+         do i = 1, 6
+            call ParseAry( FileInfo_In, CurLine, 'LinDragCov row '//trim(Num2LStr(i)), LinDragRow, 6, ErrStat2, ErrMsg2, UnEc )
+               if (Failed()) return;
+            InputFileData%LinDragCov(i,:) = LinDragRow
+         end do
+      case (3)
+            ! LinDragFile - Table of relative-velocity covariances at points of the Morison members (quoted string)
+         call ParseVar( FileInfo_In, CurLine, 'LinDragFile', InputFileData%LinDragFile, ErrStat2, ErrMsg2, UnEc )
+            if (Failed()) return;
+         if ( PathIsRelative( InputFileData%LinDragFile ) ) then
+            call GetPath( TRIM(InputFileName), TmpPath )
+            InputFileData%LinDragFile = TRIM(TmpPath)//TRIM(InputFileData%LinDragFile)
+         end if
+         call ReadLinDragTable( InputFileData%LinDragFile, InputFileData%LinDragTab, ErrStat2, ErrMsg2 )
+            if (Failed()) return;
+      end select
+   end if
+
+
    !-------------------------------------------------------------------------------------------------
    ! This is the end of the input file
    !-------------------------------------------------------------------------------------------------
@@ -1359,6 +1406,57 @@ CONTAINS
          ! Cleanup the Echo file and global variables
       if (UnEc > 0)  close ( UnEc )
    END SUBROUTINE Cleanup
+
+   !..............................
+   !> Read the relative-velocity covariance table of LinDragMod = 3: one row per point, x y z Cxx Cyy Czz Cxy Cxz Cyz
+   !! (global frame, m and m^2/s^2). Blank lines and lines starting with ! or # are skipped.
+   SUBROUTINE ReadLinDragTable( FileName, Tab, ErrStat3, ErrMsg3 )
+      CHARACTER(*),            INTENT(IN   ) :: FileName
+      REAL(R8Ki), ALLOCATABLE, INTENT(  OUT) :: Tab(:,:)
+      INTEGER(IntKi),          INTENT(  OUT) :: ErrStat3
+      CHARACTER(*),            INTENT(  OUT) :: ErrMsg3
+      INTEGER(IntKi)       :: Un, ios, nRow, pass, iLine
+      CHARACTER(1024)      :: Buf
+      REAL(R8Ki)           :: Row(9)
+      ErrStat3 = ErrID_None
+      ErrMsg3  = ''
+      CALL GetNewUnit( Un, ErrStat3, ErrMsg3 )
+      CALL OpenFInpFile( Un, TRIM(FileName), ErrStat3, ErrMsg3 )
+      IF ( ErrStat3 >= AbortErrLev ) RETURN
+      DO pass = 1, 2
+         REWIND( Un )
+         nRow = 0; iLine = 0
+         DO
+            READ( Un, '(A)', IOSTAT=ios ) Buf
+            IF ( ios /= 0 ) EXIT
+            iLine = iLine + 1
+            Buf = ADJUSTL( Buf )
+            IF ( LEN_TRIM(Buf) == 0 .OR. Buf(1:1) == '!' .OR. Buf(1:1) == '#' ) CYCLE
+            READ( Buf, *, IOSTAT=ios ) Row
+            IF ( ios /= 0 ) THEN
+               ErrStat3 = ErrID_Fatal
+               ErrMsg3  = 'LinDragFile: line '//TRIM(Num2LStr(iLine))//' of '//TRIM(FileName)// &
+                          ' does not hold the 9 values x y z Cxx Cyy Czz Cxy Cxz Cyz.'
+               CLOSE( Un ); RETURN
+            END IF
+            nRow = nRow + 1
+            IF ( pass == 2 ) Tab(:, nRow) = Row
+         END DO
+         IF ( pass == 1 ) THEN
+            IF ( nRow == 0 ) THEN
+               ErrStat3 = ErrID_Fatal
+               ErrMsg3  = 'LinDragFile '//TRIM(FileName)//' holds no data rows.'
+               CLOSE( Un ); RETURN
+            END IF
+            ALLOCATE( Tab(9, nRow), STAT=ios )
+            IF ( ios /= 0 ) THEN
+               ErrStat3 = ErrID_Fatal; ErrMsg3 = 'LinDragFile: cannot allocate the table.'
+               CLOSE( Un ); RETURN
+            END IF
+         END IF
+      END DO
+      CLOSE( Un )
+   END SUBROUTINE ReadLinDragTable
 END SUBROUTINE HydroDyn_ParseInput
 
 

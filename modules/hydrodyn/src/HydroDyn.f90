@@ -281,7 +281,7 @@ SUBROUTINE HydroDyn_Init( InitInp, u, p, x, xd, z, OtherState, y, m, Interval, I
       call move_alloc(InputFileData%AddCLin, p%AddCLin )
       call move_alloc(InputFileData%AddBLin, p%AddBLin )
       call move_alloc(InputFileData%AddBQuad,p%AddBQuad)
-      
+
          ! Set summary unit number in Morison initialization input data
       InputFileData%Morison%UnSum         = InputFileData%UnSum
     
@@ -918,6 +918,14 @@ SUBROUTINE HydroDyn_Init( InitInp, u, p, x, xd, z, OtherState, y, m, Interval, I
       !............................................................................................
       ! Module Variables:
       !............................................................................................
+
+         ! Quadrature for equivalent linearization of velocity-dependent nonlinear loads (needs the Morison mesh)
+      call HD_InitLinDrag( InputFileData, InitInp%Linearize, u%Morison%Mesh, p, ErrStat2, ErrMsg2 )
+         CALL SetErrStat(ErrStat2,ErrMsg2,ErrStat,ErrMsg,RoutineName)
+         IF ( ErrStat >= AbortErrLev ) THEN
+            CALL CleanUp()
+            RETURN
+         END IF
 
       call HydroDyn_InitVars(InitOut%Vars, u, p, x, y, m, InitOut, InputFileData, InitInp%Linearize, ErrStat2, ErrMsg2)
          CALL SetErrStat(ErrStat2,ErrMsg2,ErrStat,ErrMsg,RoutineName)
@@ -2164,6 +2172,13 @@ SUBROUTINE HD_JacobianPInput(Vars, t, u, p, x, xd, z, OtherState, y, m, ErrStat,
             calcNonlinearFKLds = .false.
          end select
 
+         ! Equivalent linearization of velocity-dependent nonlinear loads: velocity columns are the
+         ! quadrature-weighted mean of the small-step Jacobian along the prescribed rigid-body motion
+         if (p%LinDragMod > 0 .and. IsLinDragVar(Vars%u(i))) then
+            call LinDragColumns(i); if (Failed()) return
+            cycle
+         end if
+
          ! Loop through number of linearization perturbations in variable
          do j = 1, Vars%u(i)%Num
 
@@ -2209,11 +2224,14 @@ SUBROUTINE HD_JacobianPInput(Vars, t, u, p, x, xd, z, OtherState, y, m, ErrStat,
       
       offsetI = 0
       dXdu = 0.0_R8Ki
-      
+
+      ! Excitation states are driven by the wave elevation at the platform reference point (extended input)
       do j = 1,p%nWAMITObj
-         do i = 1,p%WAMIT(j)%SS_Exctn%numStates
-            dXdu(offsetI+i,m%Jac%Nu) = p%WAMIT(j)%SS_Exctn%B(i) ! B is numStates by 1
-         end do
+         if (iVarWaveElev0 > 0) then
+            do i = 1,p%WAMIT(j)%SS_Exctn%numStates
+               dXdu(offsetI+i,Vars%u(iVarWaveElev0)%iLoc(1)) = p%WAMIT(j)%SS_Exctn%B(i) ! B is numStates by 1
+            end do
+         end if
          offsetI = offsetI + p%WAMIT(j)%SS_Exctn%numStates
       end do
 
@@ -2306,9 +2324,96 @@ SUBROUTINE HD_JacobianPInput(Vars, t, u, p, x, xd, z, OtherState, y, m, ErrStat,
    
 contains
    logical function Failed()
-      call SetErrStat(ErrStat2, ErrMsg2, ErrStat, ErrMsg, RoutineName) 
+      call SetErrStat(ErrStat2, ErrMsg2, ErrStat, ErrMsg, RoutineName)
       Failed =  ErrStat >= AbortErrLev
-   end function Failed  
+   end function Failed
+
+   !> True for the translational and angular velocity inputs of the Morison, WAMIT, and platform-reference-point meshes
+   !! (LinDragMod = 1 and 2), or for the translational velocity of the Morison mesh (LinDragMod = 3)
+   logical function IsLinDragVar(Var)
+      type(ModVarType), intent(in) :: Var
+      IsLinDragVar = .false.
+      if (p%LinDragMod == 3) then
+         IsLinDragVar = Var%DL%Num == HydroDyn_u_Morison_Mesh .and. Var%Field == FieldTransVel
+         return
+      end if
+      if (Var%Field /= FieldTransVel .and. Var%Field /= FieldAngularVel) return
+      select case (Var%DL%Num)
+      case (HydroDyn_u_Morison_Mesh, HydroDyn_u_WAMITMesh, HydroDyn_u_PRPMesh)
+         IsLinDragVar = .true.
+      end select
+   end function IsLinDragVar
+
+   !> Velocity offsets of the velocity inputs at one quadrature point: rigid-body motion with platform-reference-point
+   !! velocity DV = (V; Omega) for LinDragMod = 1 and 2; Morison node offsets L_n DV for LinDragMod = 3
+   subroutine LinDragOffset(DV, Offset)
+      real(R8Ki), intent(in   ) :: DV(:)
+      real(R8Ki), intent(inout) :: Offset(:)
+      integer(IntKi)            :: iv, nd, k0
+      real(R8Ki)                :: r0(3), r(3)
+      Offset = 0.0_R8Ki
+      if (p%LinDragMod == 3) then
+         do iv = 1, size(Vars%u)
+            if (Vars%u(iv)%DL%Num /= HydroDyn_u_Morison_Mesh .or. Vars%u(iv)%Field /= FieldTransVel) cycle
+            do nd = 1, Vars%u(iv)%Nodes
+               k0 = Vars%u(iv)%iLoc(1) + 3*(nd - 1)
+               Offset(k0:k0 + 2) = matmul(p%LinDragL(:, 1:size(DV), nd), DV)
+            end do
+         end do
+         return
+      end if
+      r0 = real(u%PRPMesh%Position(:,1), R8Ki) + u%PRPMesh%TranslationDisp(:,1)
+      do iv = 1, size(Vars%u)
+         if (.not. IsLinDragVar(Vars%u(iv))) cycle
+         do nd = 1, Vars%u(iv)%Nodes
+            k0 = Vars%u(iv)%iLoc(1) + 3*(nd - 1)
+            if (Vars%u(iv)%Field == FieldAngularVel) then
+               Offset(k0:k0 + 2) = DV(4:6)
+            else
+               select case (Vars%u(iv)%DL%Num)
+               case (HydroDyn_u_Morison_Mesh)
+                  r = real(u%Morison%Mesh%Position(:,nd), R8Ki) + u%Morison%Mesh%TranslationDisp(:,nd)
+               case (HydroDyn_u_WAMITMesh)
+                  r = real(u%WAMITMesh%Position(:,nd), R8Ki) + u%WAMITMesh%TranslationDisp(:,nd)
+               case default
+                  r = real(u%PRPMesh%Position(:,nd), R8Ki) + u%PRPMesh%TranslationDisp(:,nd)
+               end select
+               Offset(k0:k0 + 2) = DV(1:3) + cross_product(DV(4:6), r - r0)
+            end if
+         end do
+      end do
+   end subroutine LinDragOffset
+
+   !> Velocity columns of variable iVar: K = sum_s W(s) * J(u_op + offset_s), J by central difference with a small step
+   subroutine LinDragColumns(iVar)
+      integer(IntKi), intent(in) :: iVar
+      integer(IntKi)             :: s, jj, c
+      real(R8Ki)                 :: h
+      real(R8Ki), allocatable    :: Offset(:), uBase(:), dCol(:)
+      allocate(Offset(size(m%Jac%u)), uBase(size(m%Jac%u)), dCol(size(dYdu, 1)))
+      h = 1.0e-3_R8Ki*Vars%u(iVar)%Perturb
+      do jj = 1, Vars%u(iVar)%Num
+         dYdu(:, Vars%u(iVar)%iLoc(1) + jj - 1) = 0.0_R8Ki
+      end do
+      do s = 1, size(p%LinDragW)
+         call LinDragOffset(p%LinDragDV(:, s), Offset)
+         uBase = m%Jac%u + Offset
+         do jj = 1, Vars%u(iVar)%Num
+            c = Vars%u(iVar)%iLoc(1) + jj - 1
+            m%Jac%u_perturb = uBase
+            m%Jac%u_perturb(c) = uBase(c) + h
+            call HydroDyn_VarsUnpackInput(Vars, m%Jac%u_perturb, m%u_perturb)
+            call HydroDyn_CalcOutput(t, m%u_perturb, p, x, xd, z, OtherState, m%y_lin, m, ErrStat2, ErrMsg2, .false., .false.); if (Failed()) return
+            call HydroDyn_VarsPackOutput(Vars, m%y_lin, m%Jac%y_pos)
+            m%Jac%u_perturb(c) = uBase(c) - h
+            call HydroDyn_VarsUnpackInput(Vars, m%Jac%u_perturb, m%u_perturb)
+            call HydroDyn_CalcOutput(t, m%u_perturb, p, x, xd, z, OtherState, m%y_lin, m, ErrStat2, ErrMsg2, .false., .false.); if (Failed()) return
+            call HydroDyn_VarsPackOutput(Vars, m%y_lin, m%Jac%y_neg)
+            call MV_ComputeCentralDiff(Vars%y, h, m%Jac%y_pos, m%Jac%y_neg, dCol)
+            dYdu(:, c) = dYdu(:, c) + p%LinDragW(s)*dCol
+         end do
+      end do
+   end subroutine LinDragColumns
 END SUBROUTINE HD_JacobianPInput
 !----------------------------------------------------------------------------------------------------------------------------------
 !> Routine to compute the Jacobians of the output (Y), continuous- (X), discrete- (Xd), and constraint-state (Z) functions
@@ -2545,6 +2650,294 @@ SUBROUTINE HD_JacobianPConstrState(Vars, t, u, p, x, xd, z, OtherState, y, m, Er
 
 END SUBROUTINE HD_JacobianPConstrState
 !++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+
+!----------------------------------------------------------------------------------------------------------------------------------
+!> Set up the quadrature used for equivalent linearization of the velocity-dependent nonlinear loads (viscous drag).
+!!
+!! The linearized velocity Jacobian is the weighted mean of the exact (small-step) Jacobian evaluated with the platform moving
+!! as a rigid body at each quadrature point:  K = sum_s W(s) J(v_op + DV(:,s)), with the weights summing to one so that loads
+!! linear in the velocity are unchanged.
+!!   LinDragMod = 1 (harmonic): DV = Amp sin(theta), W proportional to cos(theta)^2, with a Gauss-Legendre rule in theta on
+!!                each half period. This is the first-harmonic (describing-function) linearization, obtained by integrating
+!!                its definition by parts; for a load C |v| v and velocity amplitude a it gives 8 C a / (3 pi).
+!!   LinDragMod = 2 (stochastic): DV = S z with S S^T the velocity covariance and z standard normal in all six dimensions,
+!!                from a Halton sequence mapped through the inverse normal distribution, each point paired with its mirror.
+!!                For a Gaussian velocity this is the statistical linearization K = E[J] (Stein's lemma); for C |v| v and
+!!                standard deviation sigma it gives sqrt(8/pi) C sigma (within about 0.3 % with LinDragNQ = 16).
+!!   LinDragMod = 3 (stochastic, relative velocity): as 2, but each Morison node is offset by its own relative-velocity
+!!                covariance (fluid minus structure, including the incident-wave kinematics), taken from the nearest point of
+!!                the LinDragFile table: offset = L_n xi, with L_n L_n^T the covariance at node n. All nodes share the
+!!                standard normal points xi; since the drag at a node depends only on the relative velocity at that node,
+!!                each node receives its own expectation E[J_n] exactly.
+subroutine HD_InitLinDrag(InputFileData, Linearize, MorMesh, p, ErrStat, ErrMsg)
+   type(HydroDyn_InputFile),     intent(in   ) :: InputFileData
+   logical,                      intent(in   ) :: Linearize
+   type(MeshType),               intent(in   ) :: MorMesh       !< Morison input mesh (node reference positions)
+   type(HydroDyn_ParameterType), intent(inout) :: p
+   integer(IntKi),               intent(  out) :: ErrStat
+   character(*),                 intent(  out) :: ErrMsg
+
+   character(*), parameter :: RoutineName = 'HD_InitLinDrag'
+   integer(IntKi), parameter :: MaxDim  = 3                 ! maximum number of principal directions kept (stochastic)
+   integer(IntKi), parameter :: MaxHalf = 16                ! maximum number of points on each half line (stochastic)
+   integer(IntKi)          :: n, s, k, d, ns, info, idx(MaxDim), keep(MaxDim), nd, j, jmin
+   real(R8Ki)              :: theta, lam(6), vec(6,6), work(64), total, kept, lmax, c3(3,3), l3(3), dist, dmin, r(3)
+   real(R8Ki)              :: c6(6,6), z6(6)
+   integer(IntKi), parameter :: Primes6(6) = [2, 3, 5, 7, 11, 13]      ! Halton bases (LinDragMod = 2)
+   real(R8Ki), allocatable :: xi(:), w(:)
+
+   ErrStat = ErrID_None
+   ErrMsg  = ''
+   p%LinDragMod = 0
+   if (.not. Linearize .or. InputFileData%LinDragMod == 0) return
+
+   n = InputFileData%LinDragNQ
+   select case (InputFileData%LinDragMod)
+   case (1, 2, 3)
+   case default
+      call SetErrStat(ErrID_Fatal, 'LinDragMod must be 0, 1, 2, or 3.', ErrStat, ErrMsg, RoutineName); return
+   end select
+   if (InputFileData%NBody /= 1) then
+      call SetErrStat(ErrID_Fatal, 'LinDragMod > 0 requires a single rigid body (NBody = 1).', ErrStat, ErrMsg, RoutineName); return
+   end if
+   p%LinDragMod = InputFileData%LinDragMod
+
+   if (p%LinDragMod == 1) then
+      ! Gauss-Legendre rule on each half period [0, pi] and [pi, 2 pi]: for zero mean velocity the kink of a |v| v load
+      ! sits at the interval ends, where the rule has no node (a midpoint rule over the full period converges only as 1/n^2).
+      if (n < 4 .or. mod(n, 2) /= 0 .or. n > 4*MaxHalf) then
+         call SetErrStat(ErrID_Fatal, 'LinDragNQ must be even and between 4 and '//trim(Num2LStr(4*MaxHalf))// &
+                         ' when LinDragMod = 1.', ErrStat, ErrMsg, RoutineName); return
+      end if
+      call GaussLegendre(n/2, xi, w, info)
+      if (info /= 0) then
+         call SetErrStat(ErrID_Fatal, 'Quadrature rule for LinDragMod = 1 could not be computed.', ErrStat, ErrMsg, RoutineName); return
+      end if
+      allocate(p%LinDragDV(6, n), p%LinDragW(n))
+      do k = 0, 1
+         do s = 1, n/2
+            theta = Pi_D*(0.5_R8Ki*(1.0_R8Ki + xi(s)) + real(k, R8Ki))
+            p%LinDragDV(:, k*(n/2) + s) = InputFileData%LinDragAmp*sin(theta)
+            p%LinDragW(k*(n/2) + s)     = w(s)*cos(theta)**2
+         end do
+      end do
+      p%LinDragW = p%LinDragW/sum(p%LinDragW)
+      return
+   end if
+
+   if (mod(n, 2) /= 0 .or. n < 2 .or. n > 2*MaxHalf) then
+      call SetErrStat(ErrID_Fatal, 'LinDragNQ must be even and between 2 and '//trim(Num2LStr(2*MaxHalf))//' when LinDragMod = '// &
+                      trim(Num2LStr(p%LinDragMod))//'.', ErrStat, ErrMsg, RoutineName); return
+   end if
+
+   if (p%LinDragMod == 3) then
+      ! Relative-velocity covariance factor at each Morison node, from the nearest table point
+      if (.not. MorMesh%Committed) then
+         call SetErrStat(ErrID_Fatal, 'LinDragMod = 3 requires Morison members.', ErrStat, ErrMsg, RoutineName); return
+      end if
+      lmax = 0.0_R8Ki
+      do j = 1, size(InputFileData%LinDragTab, 2)
+         lmax = max(lmax, maxval(InputFileData%LinDragTab(4:6, j)))
+      end do
+      if (lmax <= 0.0_R8Ki) then
+         call SetErrStat(ErrID_Fatal, 'LinDragFile must hold a positive variance.', ErrStat, ErrMsg, RoutineName); return
+      end if
+      allocate(p%LinDragL(3, 3, MorMesh%Nnodes))
+      p%LinDragL = 0.0_R8Ki
+      d = 0
+      do nd = 1, MorMesh%Nnodes
+         r = real(MorMesh%Position(:, nd), R8Ki)
+         jmin = 1; dmin = huge(1.0_R8Ki)
+         do j = 1, size(InputFileData%LinDragTab, 2)
+            dist = sum((InputFileData%LinDragTab(1:3, j) - r)**2)
+            if (dist < dmin) then
+               dmin = dist; jmin = j
+            end if
+         end do
+         associate (row => InputFileData%LinDragTab(:, jmin))
+            c3 = reshape([row(4), row(7), row(8), row(7), row(5), row(9), row(8), row(9), row(6)], [3, 3])
+         end associate
+         call dsyev('V', 'U', 3, c3, 3, l3, work, size(work), info)
+         if (info /= 0) then
+            call SetErrStat(ErrID_Fatal, 'Eigen-decomposition of a LinDragFile covariance failed.', ErrStat, ErrMsg, RoutineName); return
+         end if
+         if (l3(1) < -1.0e-8_R8Ki*lmax) then
+            call SetErrStat(ErrID_Fatal, 'LinDragFile row '//trim(Num2LStr(jmin))//' is not positive semi-definite.', &
+                            ErrStat, ErrMsg, RoutineName); return
+         end if
+         k = 0
+         do j = 3, 1, -1                                  ! descending eigenvalues
+            if (l3(j) <= 1.0e-10_R8Ki*lmax) exit
+            k = k + 1
+            p%LinDragL(:, k, nd) = sqrt(l3(j))*c3(:, j)
+         end do
+         d = max(d, k)
+      end do
+      call HalfRangeGauss(n/2, xi, w, info)
+      if (info /= 0) then
+         call SetErrStat(ErrID_Fatal, 'Quadrature rule for LinDragMod = 3 could not be computed.', ErrStat, ErrMsg, RoutineName); return
+      end if
+      ! Tensor product over d directions; LinDragDV holds the standard normal coordinates
+      ns = n**d
+      allocate(p%LinDragDV(d, ns), p%LinDragW(ns))
+      idx = 1
+      do s = 1, ns
+         p%LinDragW(s) = 1.0_R8Ki
+         do k = 1, d
+            p%LinDragDV(k, s) = xi(idx(k))
+            p%LinDragW(s)     = p%LinDragW(s)*w(idx(k))
+         end do
+         do k = 1, d
+            idx(k) = idx(k) + 1
+            if (idx(k) <= n) exit
+            idx(k) = 1
+         end do
+      end do
+      p%LinDragW = p%LinDragW/sum(p%LinDragW)
+      return
+   end if
+
+   ! Stochastic: symmetrised low-discrepancy rule over the full covariance. The offsets are DV = S z with S the symmetric
+   ! square root of LinDragCov (a singular covariance is allowed) and z the inverse normal of a six-dimensional Halton point;
+   ! each point is paired with its mirror -DV and all weights are equal, so loads linear in the velocity are unchanged.
+   ! All six dimensions are kept: ranking principal directions of LinDragCov would compare translational (m/s)^2 with
+   ! rotational (rad/s)^2 variances and drop the rotational velocities of a drag-damped platform. A product rule over six
+   ! dimensions is too costly, and a product rule's exactness for a kink aligned with a direction is lost once the kink
+   ! (one body-frame velocity component) is not a principal direction; the Halton rule converges in either case.
+   vec = 0.5_R8Ki*(InputFileData%LinDragCov + transpose(InputFileData%LinDragCov))
+   call dsyev('V', 'U', 6, vec, 6, lam, work, size(work), info)
+   if (info /= 0) then
+      call SetErrStat(ErrID_Fatal, 'Eigen-decomposition of LinDragCov failed.', ErrStat, ErrMsg, RoutineName); return
+   end if
+   lmax  = maxval(lam)
+   if (lmax <= 0.0_R8Ki) then
+      call SetErrStat(ErrID_Fatal, 'LinDragCov must have a positive eigenvalue.', ErrStat, ErrMsg, RoutineName); return
+   end if
+   if (minval(lam) < -1.0e-8_R8Ki*lmax) then
+      call SetErrStat(ErrID_Fatal, 'LinDragCov must be positive semi-definite.', ErrStat, ErrMsg, RoutineName); return
+   end if
+   do k = 1, 6                                           ! S = V diag(sqrt(lambda)) V^T
+      c6(:, k) = vec(:, k)*sqrt(max(lam(k), 0.0_R8Ki))
+   end do
+   c6 = matmul(c6, transpose(vec))
+
+   ns = n**3                                             ! n even, so ns is even: ns/2 mirror pairs
+   allocate(p%LinDragDV(6, ns), p%LinDragW(ns))
+   do s = 1, ns/2
+      do k = 1, 6
+         z6(k) = InvNormal(Halton(s, Primes6(k)))
+      end do
+      p%LinDragDV(:, 2*s - 1) =  matmul(c6, z6)
+      p%LinDragDV(:, 2*s)     = -p%LinDragDV(:, 2*s - 1)
+   end do
+   p%LinDragW = 1.0_R8Ki/real(ns, R8Ki)
+
+contains
+
+   !> Gauss rule with nh points for the weight exp(-x^2/2) on x > 0 (Golub-Welsch from the moments), mirrored to a
+   !! symmetric 2*nh-point rule for the standard normal; weights sum to one.
+   !> Radical inverse of the index i in the given base (one coordinate of a Halton point), in (0, 1) for i >= 1.
+   function Halton(i, base) result(h)
+      integer(IntKi), intent(in) :: i, base
+      real(R8Ki)                 :: h, f
+      integer(IntKi)             :: m
+      h = 0.0_R8Ki; f = 1.0_R8Ki; m = i
+      do while (m > 0)
+         f = f/real(base, R8Ki)
+         h = h + f*real(mod(m, base), R8Ki)
+         m = m/base
+      end do
+   end function Halton
+
+   !> Inverse of the standard normal distribution function: rational approximation (Acklam) refined by one Halley step.
+   function InvNormal(u) result(x)
+      real(R8Ki), intent(in) :: u
+      real(R8Ki)             :: x, q, r, e, d
+      real(R8Ki), parameter  :: a(6) = [-3.969683028665376e+01_R8Ki, 2.209460984245205e+02_R8Ki, -2.759285104469687e+02_R8Ki, &
+                                        1.383577518672690e+02_R8Ki, -3.066479806614716e+01_R8Ki, 2.506628277459239e+00_R8Ki]
+      real(R8Ki), parameter  :: b(5) = [-5.447609879822406e+01_R8Ki, 1.615858368580409e+02_R8Ki, -1.556989798598866e+02_R8Ki, &
+                                        6.680131188771972e+01_R8Ki, -1.328068155288572e+01_R8Ki]
+      real(R8Ki), parameter  :: c(6) = [-7.784894002430293e-03_R8Ki, -3.223964580411365e-01_R8Ki, -2.400758277161838e+00_R8Ki, &
+                                        -2.549732539343734e+00_R8Ki, 4.374664141464968e+00_R8Ki, 2.938163982698783e+00_R8Ki]
+      real(R8Ki), parameter  :: dd(4) = [7.784695709041462e-03_R8Ki, 3.224671290700398e-01_R8Ki, 2.445134137142996e+00_R8Ki, &
+                                         3.754408661907416e+00_R8Ki]
+      real(R8Ki), parameter  :: plow = 0.02425_R8Ki
+      if (u < plow) then
+         q = sqrt(-2.0_R8Ki*log(u))
+         x = (((((c(1)*q + c(2))*q + c(3))*q + c(4))*q + c(5))*q + c(6))/((((dd(1)*q + dd(2))*q + dd(3))*q + dd(4))*q + 1.0_R8Ki)
+      else if (u <= 1.0_R8Ki - plow) then
+         q = u - 0.5_R8Ki
+         r = q*q
+         x = (((((a(1)*r + a(2))*r + a(3))*r + a(4))*r + a(5))*r + a(6))*q/(((((b(1)*r + b(2))*r + b(3))*r + b(4))*r + b(5))*r + 1.0_R8Ki)
+      else
+         q = sqrt(-2.0_R8Ki*log(1.0_R8Ki - u))
+         x = -(((((c(1)*q + c(2))*q + c(3))*q + c(4))*q + c(5))*q + c(6))/((((dd(1)*q + dd(2))*q + dd(3))*q + dd(4))*q + 1.0_R8Ki)
+      end if
+      e = 0.5_R8Ki*erfc(-x/sqrt(2.0_R8Ki)) - u          ! one Halley step: full double precision
+      d = e*sqrt(TwoPi_D)*exp(0.5_R8Ki*x*x)
+      x = x - d/(1.0_R8Ki + 0.5_R8Ki*x*d)
+   end function InvNormal
+
+   subroutine HalfRangeGauss(nh, x, wt, info)
+      integer(IntKi),          intent(in ) :: nh
+      real(R8Ki), allocatable, intent(out) :: x(:), wt(:)
+      integer(IntKi),          intent(out) :: info
+      real(R8Ki)              :: mom(0:2*nh), hk(nh + 1, nh + 1), aj(nh), bj(nh), tj(nh, nh), lamj(nh), wkj(max(64, 3*nh))
+      integer(IntKi)          :: i, j
+      do i = 0, 2*nh
+         mom(i) = 2.0_R8Ki**(0.5_R8Ki*real(i - 1, R8Ki))*gamma(0.5_R8Ki*real(i + 1, R8Ki))
+      end do
+      do j = 1, nh + 1
+         do i = 1, nh + 1
+            hk(i, j) = mom(i + j - 2)
+         end do
+      end do
+      call dpotrf('U', nh + 1, hk, nh + 1, info)            ! hk = R^T R, R upper triangular
+      if (info /= 0) return
+      do j = 1, nh
+         aj(j) = hk(j, j + 1)/hk(j, j)
+         if (j > 1) aj(j) = aj(j) - hk(j - 1, j)/hk(j - 1, j - 1)
+         bj(j) = hk(j + 1, j + 1)/hk(j, j)
+      end do
+      tj = 0.0_R8Ki
+      do j = 1, nh
+         tj(j, j) = aj(j)
+         if (j < nh) then
+            tj(j, j + 1) = bj(j)
+            tj(j + 1, j) = bj(j)
+         end if
+      end do
+      call dsyev('V', 'U', nh, tj, nh, lamj, wkj, size(wkj), info)
+      if (info /= 0) return
+      allocate(x(2*nh), wt(2*nh))
+      do j = 1, nh
+         x(nh + j)      =  lamj(j)
+         x(nh + 1 - j)  = -lamj(j)
+         wt(nh + j)     =  mom(0)*tj(1, j)**2
+         wt(nh + 1 - j) =  wt(nh + j)
+      end do
+      wt = wt/sum(wt)
+   end subroutine HalfRangeGauss
+
+   !> Gauss-Legendre rule with m points on [-1, 1] (Golub-Welsch); weights sum to two.
+   subroutine GaussLegendre(m, x, wt, info)
+      integer(IntKi),          intent(in ) :: m
+      real(R8Ki), allocatable, intent(out) :: x(:), wt(:)
+      integer(IntKi),          intent(out) :: info
+      real(R8Ki)              :: tj(m, m), wkj(max(64, 3*m))
+      integer(IntKi)          :: j
+      tj = 0.0_R8Ki
+      do j = 1, m - 1
+         tj(j, j + 1) = real(j, R8Ki)/sqrt(4.0_R8Ki*real(j, R8Ki)**2 - 1.0_R8Ki)
+         tj(j + 1, j) = tj(j, j + 1)
+      end do
+      allocate(x(m), wt(m))
+      call dsyev('V', 'U', m, tj, m, x, wkj, size(wkj), info)
+      if (info /= 0) return
+      wt = 2.0_R8Ki*tj(1, :)**2
+   end subroutine GaussLegendre
+
+end subroutine HD_InitLinDrag
 
 subroutine HD_PackExtInputAry(Vars, u, ValAry)
    type(ModVarsType), intent(in)          :: Vars        !< Module variables

@@ -216,6 +216,11 @@ typedef	^	FAST_ParameterType	ReKi	TrimTol	-	-	-	"Tolerance for the rotational sp
 typedef	^	FAST_ParameterType	ReKi	TrimGain	-	-	-	"Proportional gain for the rotational speed error (>0) [unused if Linearize=False; used only if CalcSteady=True]"	"rad/(rad/s) for yaw or pitch; Nm/(rad/s) for torque"
 typedef	^	FAST_ParameterType	ReKi	Twr_Kdmp	-	-	-	"Damping factor for the tower [unused if Linearize=False; used only if CalcSteady=True]"	"N/(m/s)"
 typedef	^	FAST_ParameterType	ReKi	Bld_Kdmp	-	-	-	"Damping factor for the blades [unused if Linearize=False; used only if CalcSteady=True]"	"N/(m/s)"
+typedef	^	FAST_ParameterType	LOGICAL	LinEquil	-	.false.	-	"Solve for the static equilibrium (Newton iteration on the full-system state derivative) before the first linearization? [parked or idling rotor; used only if Linearize=True and CalcSteady=False]"	-
+typedef	^	FAST_ParameterType	IntKi	OrbitAccel	-	0	-	"Periodic steady-state acceleration: 0 = off, 1 = Newton shooting with the linearized one-revolution sensitivity, N>1 = Anderson extrapolation from N past revolutions [used only if CalcSteady=True]"	-
+typedef	^	FAST_ParameterType	LOGICAL	OrbitMBC	-	.false.	-	"Newton shooting (OrbitAccel=1): one-revolution sensitivity in multi-blade coordinates and steps propagated to the time they are applied [3 blades; used only if CalcSteady=True]"	-
+typedef	^	FAST_ParameterType	ReKi	LinStepScale	-	1.0	-	"Scale factor on the finite-difference steps of the module continuous states in linearization [default 1]"	-
+typedef	^	FAST_ParameterType	LOGICAL	LinStepCheck	-	.false.	-	"Check the finite-difference Jacobians at the steps h, h/2 and h/4: extrapolate where the function is smooth, report where it is not differentiable"	-
 typedef	^	FAST_ParameterType	IntKi	NLinTimes	-	-	-	"Number of LinTimes, or equally-spaced azimuth steps in periodic linearized model (>0)[unused if Linearize=False]"	-
 typedef  ^  FAST_ParameterType  DbKi    AzimDelta   -  -  -  "difference between two consecutive azimuth positions in CalcSteady algorithm" rad
 

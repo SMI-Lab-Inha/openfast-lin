@@ -143,6 +143,31 @@ typedef ^ ^                     R8Ki            y_azimuth               :: -  - 
 typedef ^ ^                     R8Ki            y_interp                :  -  -     "output values interpolated to target azimuth" -
 typedef ^ ^                     R8Ki            y_diff                  :  -  -     "difference between outputs from current and previous rotation" -
 typedef ^ ^                     R8Ki            y_ref                   :  -  -     "reference output values for error calculation" -
+typedef ^ ^                     logical         RevStart                -  -  -     "A rotor revolution started at this step (first target azimuth processed)" -
+typedef ^ ^                     R8Ki            RevFrac                 -  -  -     "Fraction of the last step at which the first target azimuth was crossed" -
+typedef ^ ^                     logical         Acc_HavePrev            -  -  -     "Orbit acceleration: state at the previous step is available" -
+typedef ^ ^                     logical         Acc_HaveStart           -  -  -     "Orbit acceleration: state at the start of the revolution is available" -
+typedef ^ ^                     IntKi           Acc_nHist               -  -  -     "Orbit acceleration: number of stored differences" -
+typedef ^ ^                     IntKi           Acc_iAz                 -  -  -     "Orbit acceleration: index of the rotor azimuth state (excluded), 0 if none" -
+typedef ^ ^                     R8Ki            Acc_xPrev               :  -  -     "Orbit acceleration: state vector at the previous step (glue states, trim integral)" -
+typedef ^ ^                     R8Ki            Acc_xStart              :  -  -     "Orbit acceleration: state at the start of the current revolution" -
+typedef ^ ^                     R8Ki            Acc_fPrev               :  -  -     "Orbit acceleration: previous scaled residual" -
+typedef ^ ^                     R8Ki            Acc_gPrev               :  -  -     "Orbit acceleration: previous scaled map value" -
+typedef ^ ^                     R8Ki            Acc_dF                  :: -  -     "Orbit acceleration: residual differences (state, memory)" -
+typedef ^ ^                     R8Ki            Acc_dG                  :: -  -     "Orbit acceleration: map-value differences (state, memory)" -
+typedef ^ ^                     R8Ki            Acc_scale               :  -  -     "Orbit acceleration: state scale factors" -
+typedef ^ ^                     logical         Acc_Active              -  -  -     "Orbit acceleration: extrapolation enabled (residual contracting)" -
+typedef ^ ^                     logical         Acc_Stepped             -  -  -     "Orbit acceleration: an extrapolation was applied at the start of this revolution" -
+typedef ^ ^                     R8Ki            Acc_resPrev             -  -  -     "Orbit acceleration: residual of the previous revolution" -
+typedef ^ ^                     R8Ki            Acc_resStep             -  -  -     "Orbit acceleration: residual when the last extrapolation was applied" -
+typedef ^ ^                     R8Ki            Acc_cap                 -  -  -     "Orbit acceleration: largest step relative to the residual" -
+typedef ^ ^                     R8Ki            Acc_xRestore            :  -  -     "Orbit acceleration: state before the last extrapolation" -
+typedef ^ ^                     logical         Acc_HaveM               -  -  -     "Orbit Newton: revolution sensitivity available" -
+typedef ^ ^                     R8Ki            Acc_M                   :: -  -     "Orbit Newton: one-revolution state sensitivity (scaled)" -
+typedef ^ ^                     DbKi            Acc_tStart              -  -  -     "Orbit acceleration: time at the start of the current revolution" -
+typedef ^ ^                     IntKi           Acc_iSpd                -  -  -     "Orbit Newton: index of the rotor-speed state, 0 if none" -
+typedef ^ ^                     R8Ki            Acc_A                   :: -  -     "Orbit Newton: augmented state matrix (scaled, rotating frame) of the last sensitivity" -
+typedef ^ ^                     IntKi           Acc_Trip                :: -  -     "Orbit Newton: state indices of the blade 1, 2, 3 members of each rotating-frame triplet (3, triplet)" -
 
 typedef ^ AeroMapCase           ReKi            RotSpeed                -  -  -     "Rotor speed for this case of the steady-state solve [>0]" "rad/s"
 typedef ^ ^                     ReKi            TSR                     -  -  -     "TSR for this case of the steady-state solve [>0]" "-"

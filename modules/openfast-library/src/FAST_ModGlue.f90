@@ -38,6 +38,8 @@ public :: ModGlue_Init, &
           ModGlue_CalcSteady, &
           ModGlue_SaveOperatingPoint, &
           ModGlue_RestoreOperatingPoint, &
+          ModGlue_StateJacobian, &
+          ModGlue_SetStates, &
           ModGlue_CalcWriteLinearMatrices, &
           ModGlue_CombineModules
 
@@ -676,6 +678,7 @@ subroutine ModGlue_CalcSteady(n_t_global, t_global, p, m, y, p_FAST, m_FAST, T, 
 
    ErrStat = ErrID_None
    ErrMsg = ""
+   m%CS%RevStart = .false.
 
    ! Get current azimuth angle from ElastoDyn output
    psi = real(T%ED%y(iED)%LSSTipPxa, R8Ki)
@@ -783,6 +786,15 @@ subroutine ModGlue_CalcSteady(n_t_global, t_global, p, m, y, p_FAST, m_FAST, T, 
 
       ! Save interpolated outputs for this azimuth
       m%CS%y_azimuth(:, m%Lin%AzimuthIndex) = m%CS%y_interp
+
+      ! Start of a revolution: fraction of this step at which the first target azimuth was crossed
+      if (m%Lin%AzimuthIndex == 1 .and. .not. m%CS%ForceLin) then
+         m%CS%RevStart = .true.
+         m%CS%RevFrac = 1.0_R8Ki
+         if (m%CS%psi_buffer(1) - m%CS%psi_buffer(2) > 0.0_R8Ki) then
+            m%CS%RevFrac = min(1.0_R8Ki, max(0.0_R8Ki, 1.0_R8Ki - AzimuthTargetDelta/(m%CS%psi_buffer(1) - m%CS%psi_buffer(2))))
+         end if
+      end if
 
       ! If linearization is forced
       if (m%CS%ForceLin) m%CS%IsConverged = .true.
@@ -992,17 +1004,29 @@ subroutine ModGlue_Linearize_OP(p, m, y, p_FAST, m_FAST, y_FAST, t_global, Turbi
    do i = 1, size(m%ModGlue%ModData)
       associate (ModData => m%ModGlue%ModData(i))
 
-         ! Derivatives with respect to input
-         call FAST_JacobianPInput(ModData, t_global, INPUT_CURR, STATE_CURR, Turbine, ErrStat2, ErrMsg2, &
-                                  dYdu=ModData%Lin%dYdu, dYdu_glue=m%ModGlue%Lin%dYdu, &
-                                  dXdu=ModData%Lin%dXdu, dXdu_glue=m%ModGlue%Lin%dXdu)
-         if (Failed()) return
+         if (p_FAST%LinStepCheck) then
 
-         ! Derivatives with respect to continuous state
-         call FAST_JacobianPContState(ModData, t_global, INPUT_CURR, STATE_CURR, Turbine, ErrStat2, ErrMsg2, &
-                                      dYdx=ModData%Lin%dYdx, dYdx_glue=m%ModGlue%Lin%dYdx, &
-                                      dXdx=ModData%Lin%dXdx, dXdx_glue=m%ModGlue%Lin%dXdx)
-         if (Failed()) return
+            ! Derivatives with respect to input and continuous state, checked at three steps
+            call StepCheckJacobians(ModData, .true.)
+            if (Failed()) return
+            call StepCheckJacobians(ModData, .false.)
+            if (Failed()) return
+
+         else
+
+            ! Derivatives with respect to input
+            call FAST_JacobianPInput(ModData, t_global, INPUT_CURR, STATE_CURR, Turbine, ErrStat2, ErrMsg2, &
+                                     dYdu=ModData%Lin%dYdu, dYdu_glue=m%ModGlue%Lin%dYdu, &
+                                     dXdu=ModData%Lin%dXdu, dXdu_glue=m%ModGlue%Lin%dXdu)
+            if (Failed()) return
+
+            ! Derivatives with respect to continuous state
+            call FAST_JacobianPContState(ModData, t_global, INPUT_CURR, STATE_CURR, Turbine, ErrStat2, ErrMsg2, &
+                                         dYdx=ModData%Lin%dYdx, dYdx_glue=m%ModGlue%Lin%dYdx, &
+                                         dXdx=ModData%Lin%dXdx, dXdx_glue=m%ModGlue%Lin%dXdx)
+            if (Failed()) return
+
+         end if
 
          ! Operating point values (must come after Jacobian routines because
          ! some modules calculate OP in those routines [MD])
@@ -1039,6 +1063,176 @@ subroutine ModGlue_Linearize_OP(p, m, y, p_FAST, m_FAST, y_FAST, t_global, Turbi
    m%Lin%TimeIndex = m%Lin%TimeIndex + 1
 
 contains
+
+   !> Finite-difference Jacobians of one module with respect to its inputs (IsInput) or continuous states, computed at
+   !! the steps h, h/2 and h/4, where h is the module's own perturbation. For each column, the ratio q of the
+   !! successive differences J(h) - J(h/2) and J(h/2) - J(h/4) shows how the central difference depends on the step:
+   !! q near 4 for a smooth function (truncation error proportional to h^2), q near 2 for a function that is not
+   !! differentiable at the operating point, such as quadratic drag about zero relative velocity, whose central
+   !! difference is proportional to the step. Smooth columns are replaced by the Richardson extrapolation
+   !! (4 J(h/4) - J(h/2))/3; all other columns keep the value at the default step h, and step-dependent variables are
+   !! reported. Differences are measured relative to the largest entry of each row.
+   subroutine StepCheckJacobians(MD, IsInput)
+      type(ModDataType), intent(inout)  :: MD
+      logical, intent(in)               :: IsInput
+      real(R8Ki), parameter             :: TolStep = 1.0e-7_R8Ki     ! relative change below which a column is step independent
+      real(R8Ki), parameter             :: qSmooth = 3.0_R8Ki, qRough = 1.5_R8Ki
+      real(R8Ki), allocatable           :: Ys(:, :, :), Xs(:, :, :), P0(:), sY(:), sX(:)
+      integer(IntKi), allocatable       :: Loc(:, :)
+      character(VarNameLen), allocatable:: Names(:)
+      integer(IntKi)                    :: k, iv, c, nCol, nExt, nRough
+      real(R8Ki)                        :: d12, d24, corr, corrMax
+      character(VarNameLen)             :: corrName
+      character(1024)                   :: roughList
+      character(16)                     :: what
+      logical                           :: rough
+
+      what = merge('inputs', 'states', IsInput)
+      if (IsInput) then
+         if (.not. allocated(MD%Vars%u)) return
+         if (size(MD%Vars%u) == 0) return
+         P0 = MD%Vars%u%Perturb
+         Names = MD%Vars%u%Name
+         allocate (Loc(size(MD%Vars%u), 2))
+         do iv = 1, size(MD%Vars%u)
+            Loc(iv, :) = MD%Vars%u(iv)%iLoc
+         end do
+      else
+         if (.not. allocated(MD%Vars%x)) return
+         if (size(MD%Vars%x) == 0) return
+         P0 = MD%Vars%x%Perturb
+         Names = MD%Vars%x%Name
+         allocate (Loc(size(MD%Vars%x), 2))
+         do iv = 1, size(MD%Vars%x)
+            Loc(iv, :) = MD%Vars%x(iv)%iLoc
+         end do
+      end if
+
+      do k = 1, 3
+         if (IsInput) then
+            MD%Vars%u%Perturb = P0/2.0_R8Ki**(k - 1)
+            call FAST_JacobianPInput(MD, t_global, INPUT_CURR, STATE_CURR, Turbine, ErrStat2, ErrMsg2, &
+                                     dYdu=MD%Lin%dYdu, dXdu=MD%Lin%dXdu)
+            if (ErrStat2 < AbortErrLev) call Keep(MD%Lin%dYdu, Ys, k)
+            if (ErrStat2 < AbortErrLev) call Keep(MD%Lin%dXdu, Xs, k)
+         else
+            MD%Vars%x%Perturb = P0/2.0_R8Ki**(k - 1)
+            call FAST_JacobianPContState(MD, t_global, INPUT_CURR, STATE_CURR, Turbine, ErrStat2, ErrMsg2, &
+                                         dYdx=MD%Lin%dYdx, dXdx=MD%Lin%dXdx)
+            if (ErrStat2 < AbortErrLev) call Keep(MD%Lin%dYdx, Ys, k)
+            if (ErrStat2 < AbortErrLev) call Keep(MD%Lin%dXdx, Xs, k)
+         end if
+         if (ErrStat2 >= AbortErrLev) exit
+      end do
+      if (IsInput) then
+         MD%Vars%u%Perturb = P0
+      else
+         MD%Vars%x%Perturb = P0
+      end if
+      if (ErrStat2 >= AbortErrLev) return
+
+      ! Row scales: largest entry of each row over the three steps
+      if (allocated(Ys)) sY = RowScale(Ys)
+      if (allocated(Xs)) sX = RowScale(Xs)
+
+      nCol = 0; nExt = 0; nRough = 0; corrMax = 0.0_R8Ki; corrName = ''; roughList = ''
+      do iv = 1, size(Names)
+         rough = .false.
+         do c = Loc(iv, 1), Loc(iv, 2)
+            nCol = nCol + 1
+            d12 = 0.0_R8Ki; d24 = 0.0_R8Ki
+            if (allocated(Ys)) call ColDiff(Ys, sY, c, d12, d24)
+            if (allocated(Xs)) call ColDiff(Xs, sX, c, d12, d24)
+            if (d12 <= TolStep) cycle
+            if (d12 >= qSmooth*d24) then
+               corr = 0.0_R8Ki
+               if (allocated(Ys)) call Extrapolate(Ys, sY, c, corr)
+               if (allocated(Xs)) call Extrapolate(Xs, sX, c, corr)
+               nExt = nExt + 1
+               if (corr > corrMax) then
+                  corrMax = corr
+                  corrName = Names(iv)
+               end if
+            else if (d12 >= qRough*d24) then
+               rough = .true.
+            end if
+         end do
+         if (rough) then
+            nRough = nRough + 1
+            if (len_trim(roughList) < 900) roughList = trim(roughList)//' '//trim(Names(iv))
+         end if
+      end do
+
+      ! Module matrices: extrapolated columns, default step elsewhere; then the glue matrices
+      if (IsInput) then
+         if (allocated(Ys)) MD%Lin%dYdu = Ys(:, :, 1)
+         if (allocated(Xs)) MD%Lin%dXdu = Xs(:, :, 1)
+         if (allocated(m%ModGlue%Lin%dYdu)) call XfrModToGlueMatrix(MD%Vars%y, MD%Vars%u, MD%Lin%dYdu, m%ModGlue%Lin%dYdu)
+         if (allocated(m%ModGlue%Lin%dXdu)) call XfrModToGlueMatrix(MD%Vars%x, MD%Vars%u, MD%Lin%dXdu, m%ModGlue%Lin%dXdu)
+      else
+         if (allocated(Ys)) MD%Lin%dYdx = Ys(:, :, 1)
+         if (allocated(Xs)) MD%Lin%dXdx = Xs(:, :, 1)
+         if (allocated(m%ModGlue%Lin%dYdx)) call XfrModToGlueMatrix(MD%Vars%y, MD%Vars%x, MD%Lin%dYdx, m%ModGlue%Lin%dYdx)
+         if (allocated(m%ModGlue%Lin%dXdx)) call XfrModToGlueMatrix(MD%Vars%x, MD%Vars%x, MD%Lin%dXdx, m%ModGlue%Lin%dXdx)
+      end if
+
+      if (nExt > 0) call WrScr(' Step check '//trim(MD%Abbr)//' '//trim(what)//': '//trim(Num2LStr(nExt))//' of '// &
+                               trim(Num2LStr(nCol))//' columns extrapolated, largest relative correction '// &
+                               trim(Num2LStr(real(corrMax, ReKi)))//' ('//trim(corrName)//')')
+      if (nRough > 0) call WrScr(' Step check '//trim(MD%Abbr)//' '//trim(what)//': derivative depends on the step '// &
+                                 '(not differentiable at the operating point) for'//trim(roughList))
+   end subroutine
+
+   !> Store a module Jacobian for step k
+   subroutine Keep(J, S, k)
+      real(R8Ki), allocatable, intent(in)    :: J(:, :)
+      real(R8Ki), allocatable, intent(inout) :: S(:, :, :)
+      integer(IntKi), intent(in)             :: k
+      if (.not. allocated(J)) return
+      if (k == 1) then
+         if (allocated(S)) deallocate (S)
+         allocate (S(size(J, 1), size(J, 2), 3))
+      end if
+      if (.not. allocated(S)) return
+      S(:, :, k) = J
+   end subroutine
+
+   !> Largest absolute entry of each row over the three steps (one where the row is zero at every step)
+   function RowScale(S) result(sc)
+      real(R8Ki), intent(in)  :: S(:, :, :)
+      real(R8Ki), allocatable :: sc(:)
+      integer(IntKi)          :: r
+      allocate (sc(size(S, 1)))
+      do r = 1, size(S, 1)
+         sc(r) = 0.0_R8Ki
+         if (size(S, 2) > 0) sc(r) = maxval(abs(S(r, :, :)))
+         if (sc(r) <= tiny(1.0_R8Ki)) sc(r) = 1.0_R8Ki
+      end do
+   end function
+
+   !> Largest row-relative differences J(h) - J(h/2) and J(h/2) - J(h/4) in column c
+   subroutine ColDiff(S, sc, c, d12, d24)
+      real(R8Ki), intent(in)    :: S(:, :, :), sc(:)
+      integer(IntKi), intent(in):: c
+      real(R8Ki), intent(inout) :: d12, d24
+      if (size(S, 1) == 0) return
+      d12 = max(d12, maxval(abs(S(:, c, 1) - S(:, c, 2))/sc))
+      d24 = max(d24, maxval(abs(S(:, c, 2) - S(:, c, 3))/sc))
+   end subroutine
+
+   !> Replace column c of the default-step Jacobian by the Richardson extrapolation; corr is the largest row-relative change
+   subroutine Extrapolate(S, sc, c, corr)
+      real(R8Ki), intent(inout) :: S(:, :, :)
+      real(R8Ki), intent(in)    :: sc(:)
+      integer(IntKi), intent(in):: c
+      real(R8Ki), intent(inout) :: corr
+      real(R8Ki), allocatable   :: Jr(:)
+      if (size(S, 1) == 0) return
+      Jr = (4.0_R8Ki*S(:, c, 3) - S(:, c, 2))/3.0_R8Ki
+      corr = max(corr, maxval(abs(Jr - S(:, c, 1))/sc))
+      S(:, c, 1) = Jr
+   end subroutine
+
    logical function JacobianHasNaNs(Jac, label, abbr)
       real(R8Ki), allocatable, intent(in) :: Jac(:, :)
       character(*), intent(in)            :: label, abbr
@@ -1055,6 +1249,83 @@ contains
       Failed = ErrStat >= AbortErrLev
    end function Failed
 end subroutine
+
+!> Full-system state matrix A and state derivative dx at the current operating point, without writing files.
+!! The Jacobians are those of the linearization (same perturbations and module options). On return, m%ModGlue%Lin%x
+!! holds the glue state vector, m%ModGlue%Lin%dx its time derivative, and m%ModGlue%Lin%dXdx the matrix A.
+subroutine ModGlue_StateJacobian(p_FAST, m, t_global, Turbine, ErrStat, ErrMsg)
+   type(FAST_ParameterType), intent(in)      :: p_FAST
+   type(Glue_MiscVarType), intent(inout)     :: m        !< Glue MiscVars
+   real(DbKi), intent(IN)                    :: t_global !< current (global) simulation time
+   type(FAST_TurbineType), intent(inout)     :: Turbine  !< Turbine type
+   integer(IntKi), intent(out)               :: ErrStat
+   character(*), intent(out)                 :: ErrMsg
+
+   character(*), parameter                   :: RoutineName = 'ModGlue_StateJacobian'
+   integer(IntKi)                            :: ErrStat2
+   character(ErrMsgLen)                      :: ErrMsg2
+   integer(IntKi)                            :: i
+
+   ErrStat = ErrID_None
+   ErrMsg = ""
+
+   if (allocated(m%ModGlue%Lin%dYdu)) m%ModGlue%Lin%dYdu = 0.0_R8Ki
+   if (allocated(m%ModGlue%Lin%dXdu)) m%ModGlue%Lin%dXdu = 0.0_R8Ki
+   if (allocated(m%ModGlue%Lin%dYdx)) m%ModGlue%Lin%dYdx = 0.0_R8Ki
+   if (allocated(m%ModGlue%Lin%dXdx)) m%ModGlue%Lin%dXdx = 0.0_R8Ki
+
+   do i = 1, size(m%ModGlue%ModData)
+      associate (ModData => m%ModGlue%ModData(i))
+         call FAST_JacobianPInput(ModData, t_global, INPUT_CURR, STATE_CURR, Turbine, ErrStat2, ErrMsg2, &
+                                  dYdu=ModData%Lin%dYdu, dYdu_glue=m%ModGlue%Lin%dYdu, &
+                                  dXdu=ModData%Lin%dXdu, dXdu_glue=m%ModGlue%Lin%dXdu)
+         if (Failed()) return
+         call FAST_JacobianPContState(ModData, t_global, INPUT_CURR, STATE_CURR, Turbine, ErrStat2, ErrMsg2, &
+                                      dYdx=ModData%Lin%dYdx, dYdx_glue=m%ModGlue%Lin%dYdx, &
+                                      dXdx=ModData%Lin%dXdx, dXdx_glue=m%ModGlue%Lin%dXdx)
+         if (Failed()) return
+         call FAST_GetOP(ModData, t_global, INPUT_CURR, STATE_CURR, Turbine, ErrStat2, ErrMsg2, &
+                         x_op=ModData%Lin%x, x_glue=m%ModGlue%Lin%x, &
+                         dx_op=ModData%Lin%dx, dx_glue=m%ModGlue%Lin%dx)
+         if (Failed()) return
+      end associate
+   end do
+
+   call FAST_LinearizeMappings(m%ModGlue, m%Mappings, Turbine, ErrStat2, ErrMsg2)
+   if (Failed()) return
+
+   call CalcGlueStateMatrices(m%ModGlue%Vars, m%ModGlue%Lin, real(p_FAST%UJacSclFact, R8Ki), ErrStat2, ErrMsg2)
+   if (Failed()) return
+
+contains
+   logical function Failed()
+      call SetErrStat(ErrStat2, ErrMsg2, ErrStat, ErrMsg, RoutineName)
+      Failed = ErrStat >= AbortErrLev
+   end function Failed
+end subroutine ModGlue_StateJacobian
+
+!> Replace the continuous states of the linearized modules by the glue state vector x (STATE_CURR).
+subroutine ModGlue_SetStates(m, x, Turbine, ErrStat, ErrMsg)
+   type(Glue_MiscVarType), intent(inout)     :: m        !< Glue MiscVars
+   real(R8Ki), allocatable, intent(inout)    :: x(:)     !< Glue continuous state vector
+   type(FAST_TurbineType), intent(inout)     :: Turbine  !< Turbine type
+   integer(IntKi), intent(out)               :: ErrStat
+   character(*), intent(out)                 :: ErrMsg
+   integer(IntKi)                            :: i
+   integer(IntKi)                            :: ErrStat2
+   character(ErrMsgLen)                      :: ErrMsg2
+
+   ErrStat = ErrID_None
+   ErrMsg = ""
+   do i = 1, size(m%ModGlue%ModData)
+      associate (ModData => m%ModGlue%ModData(i))
+         call FAST_SetOP(ModData, INPUT_CURR, STATE_CURR, Turbine, ErrStat2, ErrMsg2, &
+                         x_op=ModData%Lin%x, x_glue=x)
+         call SetErrStat(ErrStat2, ErrMsg2, ErrStat, ErrMsg, 'ModGlue_SetStates')
+         if (ErrStat >= AbortErrLev) return
+      end associate
+   end do
+end subroutine ModGlue_SetStates
 
 subroutine ModGlue_SaveOperatingPoint(p, m, OPIndex, NewCopy, Turbine, ErrStat, ErrMsg)
    type(Glue_ParameterType), intent(in)   :: p
