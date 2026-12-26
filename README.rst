@@ -1,3 +1,31 @@
+OpenFAST with linearization consistent with the sea state
+==========================================================
+
+This version of `OpenFAST <https://github.com/OpenFAST/openfast>`_ adds optional
+inputs for linear models of floating wind turbines that correspond to a given
+wind and sea state. It was developed at the SMI Lab, Inha University, and is
+based on the development of OpenFAST after version 5.0.0 (commit ``f3f1f7cb7``).
+It is not an official release of OpenFAST.
+
+Additions:
+
+* stochastic and harmonic linearization of the viscous drag (HydroDyn)
+* static equilibrium by Newton iteration before the linearization
+* periodic steady state by Newton shooting
+* check of the Jacobians against the perturbation size
+
+The inputs are described in
+`docs/source/user/glue-code/linearization.rst <docs/source/user/glue-code/linearization.rst>`_.
+Two changes that need no input, to the order of the AeroDyn dynamic-wake states
+and to the wave input of the HydroDyn excitation states, are described there as
+well. The code is compiled in the same way as OpenFAST. Questions about these additions can be raised as issues in
+this repository.
+
+Contact: Jae Hoon Seo, SMI Lab, Department of Naval Architecture and Ocean
+Engineering, Inha University.
+
+The original description of OpenFAST follows.
+
 OpenFAST
 ========
 

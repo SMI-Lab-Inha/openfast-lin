@@ -108,6 +108,112 @@ under the **Linearization** section.
      - When ``True``, per-module ``.lin`` files are written in addition to the
        full-system file.
 
+.. _glue-code-consistent-linearization:
+
+Linearization consistent with the sea state
+--------------------------------------------
+
+The inputs in this section are additions of this version. They are optional.
+A model without them is linearized as described in the rest of this page.
+
+Two further changes need no input and apply to every model:
+
+* With ``DBEMT_Mod=3``, both dynamic-wake states of AeroDyn are written to the
+  linearization files as first-order states, and the second one is named
+  ``intermediate vind``. The matrices are the same. The multi-blade coordinate
+  transform uses the order of the states.
+* With ``ExctnMod=2``, the wave-excitation states of HydroDyn are driven by the
+  wave-elevation input of the linear model.
+
+Primary input file
+~~~~~~~~~~~~~~~~~~
+
+The following lines may be added, in any order, after ``LinOutMod`` in the
+linearization section of the primary input file.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 15 65
+
+   * - Parameter
+     - Default
+     - Description
+   * - ``LinEquil``
+     - ``False``
+     - Find the static equilibrium by Newton iteration before the first
+       linearization. For parked and idling turbines, with
+       ``CalcSteady=False``.
+   * - ``OrbitAccel``
+     - ``0``
+     - Method for reaching the periodic steady state with ``CalcSteady=True``.
+       ``0``: time marching. ``1``: Newton shooting. ``N>1``: Anderson
+       extrapolation from the last ``N`` revolutions.
+   * - ``OrbitMBC``
+     - ``False``
+     - With ``OrbitAccel=1``, form the sensitivity over one revolution in
+       multi-blade coordinates. Recommended above rated wind speed.
+   * - ``LinStepCheck``
+     - ``False``
+     - Compute the Jacobians at the perturbation sizes *h*, *h*/2 and *h*/4.
+       Smooth columns are replaced by their Richardson extrapolation, and
+       columns that depend on the perturbation size are reported.
+   * - ``LinStepScale``
+     - ``1``
+     - Factor on the perturbation sizes of the continuous states.
+
+Example::
+
+   True          OrbitMBC        - Newton shooting: sensitivity in multi-blade coordinates (flag)
+   1             OrbitAccel      - Periodic steady-state acceleration (switch)
+
+HydroDyn input file
+~~~~~~~~~~~~~~~~~~~
+
+An additional section after the ``END`` line of the output list selects the
+linearization of the viscous drag. ``LinDragMod`` 1 and 2 apply to the strip-theory
+members and to the quadratic damping matrix ``AddBQuad``, and ``LinDragMod`` 3 to
+the strip-theory members. A single platform body (``NBody=1``) is required.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
+
+   * - Parameter
+     - Description
+   * - ``LinDragMod``
+     - ``0``: central difference (default). ``1``: harmonic linearization for
+       a given velocity amplitude of the platform. ``2``: stochastic
+       linearization for a given covariance of the platform velocity.
+       ``3``: stochastic linearization for a given covariance of the relative
+       velocity between the water and each point of the members.
+   * - ``LinDragNQ``
+     - Order of the quadrature, an even number from 4 to 64 for ``LinDragMod=1``
+       and from 2 to 32 for ``LinDragMod`` 2 and 3. ``LinDragMod=2`` uses
+       ``LinDragNQ``\ :sup:`3` points. A value of 16 is suitable.
+   * - ``LinDragAmp``
+     - For ``LinDragMod=1``: six velocity amplitudes of the platform reference
+       point (m/s, rad/s).
+   * - ``LinDragCov``
+     - For ``LinDragMod=2``: six rows of six values, the covariance of the
+       velocities of the platform reference point (m/s, rad/s).
+   * - ``LinDragFile``
+     - For ``LinDragMod=3``: name of a file with one row per point,
+       ``x y z Cxx Cyy Czz Cxy Cxz Cyz`` (m, m\ :sup:`2`/s\ :sup:`2`,
+       global frame). Each member node uses the nearest point.
+
+Example for ``LinDragMod=1`` with a surge velocity amplitude of 0.5 m/s::
+
+   ---------------------- EQUIVALENT LINEARIZATION OF VISCOUS DRAG ----------------
+   1                          LinDragMod  - Linearization of velocity-dependent nonlinear loads (switch)
+   16                         LinDragNQ   - Number of quadrature points (-)
+   0.5 0.0 0.0 0.0 0.0 0.0    LinDragAmp  - Velocity amplitudes of the platform (m/s, rad/s)
+
+The covariance corresponds to a sea state and depends on the response of the
+linear model. It is found by iteration: linearize, compute the covariance that
+the linear model predicts in the sea state, and repeat with that covariance
+until it no longer changes. Under-relaxation with a factor of about 0.6 is
+recommended.
+
 Module support for linearization
 ----------------------------------
 
