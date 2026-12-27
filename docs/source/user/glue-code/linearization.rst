@@ -125,6 +125,13 @@ Two further changes need no input and apply to every model:
 * With ``ExctnMod=2``, the wave-excitation states of HydroDyn are driven by the
   wave-elevation input of the linear model.
 
+Two regression tests of OpenFAST, ``5MW_OC4Semi_Linear`` and
+``5MW_OC4Semi_MD_Linear``, therefore differ from their reference results in the
+``B`` matrix. The coefficients of the wave-excitation states are the same, but
+they are in the column of the wave elevation instead of the column of the
+propagation direction. The ``A``, ``C`` and ``D`` matrices agree with the
+reference results within the tolerance of the tests.
+
 Primary input file
 ~~~~~~~~~~~~~~~~~~
 
